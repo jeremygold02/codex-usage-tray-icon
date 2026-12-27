@@ -395,8 +395,11 @@ impl Widget {
         if manual && pending {
             return;
         }
+        let changed = self.feed.tick(manual, self.options);
+        if self.feed.sync_active(&mut self.options) && self.options.save().is_err() {
+            self.status = Some("Couldn’t save active provider");
+        }
         let opts = self.options;
-        let changed = self.feed.tick(manual, opts);
         if pending != self.feed.refreshing() {
             self.update_spinner();
         }

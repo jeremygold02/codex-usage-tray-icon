@@ -103,6 +103,7 @@ impl ClaudeReminder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub providers: Providers,
+    pub last_active: Option<Provider>,
     pub claude_first: bool,
     pub codex: IconMetric,
     pub claude: IconMetric,
@@ -261,6 +262,9 @@ impl Options {
                     Providers::Active,
                 ],
             ),
+            last_active: [Provider::Codex, Provider::Claude]
+                .into_iter()
+                .find(|p| v["lastActive"].as_str() == Some(p.name())),
             claude_first: v["claudeFirst"].as_bool().unwrap_or(false),
             codex: metric("codexLimit"),
             claude: metric("claudeLimit"),
@@ -341,6 +345,7 @@ impl Options {
     fn encode(self) -> Value {
         json!({
             "providers":format!("{:?}",self.providers), "claudeFirst":self.claude_first,
+            "lastActive": self.last_active.map(Provider::name),
             "codexLimit":self.codex.name(), "claudeLimit":self.claude.name(),
             "creditsAtZero":self.credits, "theme":format!("{:?}",self.theme),
             "background":format!("{:?}",self.background), "accent":self.accent, "brand":self.brand,
@@ -450,6 +455,7 @@ mod tests {
         );
         let edited = Options {
             providers: Providers::Active,
+            last_active: Some(Provider::Claude),
             claude_first: true,
             codex: IconMetric::FiveHour,
             claude: IconMetric::Weekly,

@@ -51,6 +51,21 @@ impl Reading {
         self.usage.as_ref()?.icon_window(metric)
     }
 
+    fn usable(&self, provider: Provider) -> Option<bool> {
+        if self.stale {
+            return None;
+        }
+        // Either limit can block use, even if the tile displays the other one.
+        let usage = self.usage.as_ref()?;
+        let (limit, _) = usage.icon_window(IconMetric::Auto)?;
+        let credits = match (provider, usage.credits) {
+            (Provider::Codex, Some(Credits::Unlimited)) => true,
+            (Provider::Codex, Some(Credits::Balance(balance))) => balance > 0.,
+            _ => false,
+        };
+        Some(limit.used_percent < 100. || credits)
+    }
+
     fn fresh_local(&self, provider: Provider, now: i64) -> bool {
         let age_limit = match provider {
             Provider::Codex => super::local::MAX_AGE,
@@ -219,7 +234,8 @@ pub struct Feed {
     manual_codex: ManualCheck,
     manual_claude: ManualCheck,
     mode: Providers,
-    last_active: Option<(Provider, i64)>,
+    last_active: Option<Provider>,
+    last_activity_at: i64,
 }
 
 impl Feed {
@@ -244,6 +260,7 @@ impl Feed {
             manual_claude: ManualCheck::Idle,
             mode: Providers::Both,
             last_active: None,
+            last_activity_at: 0,
         }
     }
 
@@ -260,19 +277,37 @@ impl Feed {
             Providers::Both => vec![Codex, Claude],
             Providers::Codex => vec![Codex],
             Providers::Claude => vec![Claude],
-            Providers::Active => {
-                if let Some((provider, _)) = self.last_active {
-                    return vec![provider];
-                }
-                let available = |r: &Reading| !r.stale && r.window(IconMetric::Auto).is_some();
-                match (available(&self.codex), available(&self.claude)) {
-                    (true, false) => vec![Codex],
-                    (false, true) => vec![Claude],
-                    // Keep a way to open settings even without a usable reading.
-                    _ => vec![Codex, Claude],
-                }
-            }
+            Providers::Active => vec![self.active_provider()],
         }
+    }
+
+    fn active_provider(&self) -> Provider {
+        use Provider::{Claude, Codex};
+        match (self.codex.usable(Codex), self.claude.usable(Claude)) {
+            (_, Some(false)) => Codex,
+            (Some(false), Some(true)) => Claude,
+            (None, Some(true)) => self.last_active.unwrap_or(Claude),
+            _ => self.last_active.unwrap_or(Codex),
+        }
+    }
+
+    pub fn sync_active(&mut self, options: &mut Options) -> bool {
+        if options.providers != Providers::Active {
+            return false;
+        }
+        self.last_active = self.last_active.or(options.last_active);
+        // Don't let the first account to finish loading win a race on startup.
+        if self.codex.usable(Provider::Codex).is_some()
+            && self.claude.usable(Provider::Claude).is_some()
+        {
+            if self.last_active.is_none() && options.claude_first {
+                self.last_active = Some(Provider::Claude);
+            }
+            self.last_active = Some(self.active_provider());
+        }
+        let changed = options.last_active != self.last_active;
+        options.last_active = self.last_active;
+        changed
     }
 
     fn select(&mut self, mode: Providers) -> bool {
@@ -302,7 +337,6 @@ impl Feed {
             reading.usage = None;
             reading.local = false;
             reading.stale = false;
-            self.last_active = None;
         }
         true
     }
@@ -347,11 +381,10 @@ impl Feed {
             if !current.stale
                 && !stale
                 && consumed(before, &usage, now)
-                && self
-                    .last_active
-                    .is_none_or(|(_, at)| usage.updated_at >= at)
+                && usage.updated_at >= self.last_activity_at
             {
-                self.last_active = Some((provider, usage.updated_at));
+                self.last_active = Some(provider);
+                self.last_activity_at = usage.updated_at;
             }
         }
         current.usage = Some(usage);
@@ -412,16 +445,6 @@ impl Feed {
     fn expire(&mut self, now: i64) -> bool {
         let mut changed = self.codex.expire(now);
         changed |= self.claude.expire(now);
-        if let Some((provider, at)) = self.last_active {
-            let reading = self.reading(provider);
-            if now.saturating_sub(at) > FRESH_SECONDS
-                || reading.stale
-                || reading.window(IconMetric::Auto).is_none()
-            {
-                self.last_active = None;
-                changed = true;
-            }
-        }
         changed
     }
 
@@ -669,7 +692,8 @@ mod tests {
         feed.receive(Update::Codex(Err(Some(600))), 110);
         assert!(!feed.refreshing() && !feed.codex.stale);
         feed.accept(Provider::Codex, sample(115, 81.), true, false, 115);
-        assert_eq!(feed.last_active, Some((Provider::Codex, 115)));
+        assert_eq!(feed.last_active, Some(Provider::Codex));
+        assert_eq!(feed.last_activity_at, 115);
         feed.select(Providers::Claude);
         feed.select(Providers::Codex);
         feed.queue_refresh();
@@ -708,16 +732,16 @@ mod tests {
     }
 
     #[test]
-    fn active_follows_recent_consumption_and_returns_to_available_providers() {
+    fn active_follows_consumption_and_keeps_one_tile_after_idle() {
         let mut feed = Feed::new();
         feed.last_codex = Some(Instant::now());
         feed.last_claude = Some(Instant::now());
         let both = vec![Provider::Codex, Provider::Claude];
-        assert_eq!(feed.visible(Providers::Active), both);
+        assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
         feed.receive(Update::Codex(Ok(sample(100, 20.))), 100);
         assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
         feed.receive(claude(sample(100, 86.)), 100);
-        assert_eq!(feed.visible(Providers::Active), both);
+        assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
         feed.receive(claude(sample(110, 87.)), 110);
         assert_eq!(feed.visible(Providers::Active), [Provider::Claude]);
         feed.receive(Update::Codex(Ok(sample(120, 21.))), 120);
@@ -727,8 +751,64 @@ mod tests {
         assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
         feed.receive(claude(sample(1700, 88.)), 1700);
         feed.receive(Update::Codex(Ok(sample(1700, 21.))), 1700);
-        assert!(feed.expire(120 + FRESH_SECONDS + 1));
-        assert_eq!(feed.visible(Providers::Active), both);
+        assert!(!feed.expire(120 + FRESH_SECONDS + 1));
+        assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
+        feed.receive(claude(sample(2000, 90.)), 2000);
+        assert!(feed.expire(2000 + FRESH_SECONDS + 1));
+        assert!(feed.codex.stale && feed.claude.stale);
+        assert_eq!(feed.visible(Providers::Active), [Provider::Claude]);
+        assert!(feed.expire(10_001));
+        assert_eq!(feed.visible(Providers::Active), [Provider::Claude]);
+    }
+
+    #[test]
+    fn active_restores_the_saved_provider_until_use_or_exhaustion_switches_it() {
+        let mut opts = Options {
+            providers: Providers::Active,
+            last_active: Some(Provider::Claude),
+            ..Options::defaults()
+        };
+        let mut feed = Feed::new();
+        assert!(!feed.sync_active(&mut opts));
+        assert_eq!(feed.visible(Providers::Active), [Provider::Claude]);
+        feed.accept(Provider::Codex, sample(100, 24.), false, false, 100);
+        assert!(!feed.sync_active(&mut opts));
+        assert_eq!(feed.visible(Providers::Active), [Provider::Claude]);
+        feed.accept(Provider::Claude, sample(101, 99.), false, false, 101);
+        assert!(!feed.sync_active(&mut opts));
+        feed.accept(Provider::Claude, sample(102, 100.), false, false, 102);
+        assert!(feed.sync_active(&mut opts));
+        assert_eq!(opts.last_active, Some(Provider::Codex));
+        assert_eq!(feed.visible(Providers::Active), [Provider::Codex]);
+        assert_eq!(feed.visible(Providers::Claude), [Provider::Claude]);
+        assert!(!feed.sync_active(&mut opts));
+
+        let mut restarted = Feed::new();
+        assert!(!restarted.sync_active(&mut opts));
+        assert_eq!(restarted.visible(Providers::Active), [Provider::Codex]);
+        restarted.accept(Provider::Claude, sample(110, 0.), false, false, 110);
+        assert!(!restarted.sync_active(&mut opts));
+        assert_eq!(restarted.visible(Providers::Active), [Provider::Codex]);
+        restarted.accept(Provider::Claude, sample(120, 3.), false, false, 120);
+        assert!(restarted.sync_active(&mut opts));
+        assert_eq!(opts.last_active, Some(Provider::Claude));
+    }
+
+    #[test]
+    fn active_keeps_codex_eligible_when_credits_can_cover_a_limit() {
+        let mut feed = Feed::new();
+        feed.accept(Provider::Claude, sample(100, 12.), false, false, 100);
+        let mut usage = sample(100, 100.);
+        for (credits, selected) in [
+            (None, Provider::Claude),
+            (Some(Credits::Balance(0.)), Provider::Claude),
+            (Some(Credits::Balance(0.01)), Provider::Codex),
+            (Some(Credits::Unlimited), Provider::Codex),
+        ] {
+            usage.credits = credits;
+            feed.codex.usage = Some(usage.clone());
+            assert_eq!(feed.visible(Providers::Active), [selected]);
+        }
     }
 
     #[test]

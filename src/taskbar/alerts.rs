@@ -1,6 +1,6 @@
 //! Edge-triggered local notices. No notification is generated for the first
 //! sample, a settings change, or a stale account reading.
-use super::data::{Feed, Provider, Reading};
+use super::data::{Feed, Provider, Providers, Reading};
 use super::options::{Chime, Options};
 use crate::settings::IconMetric;
 use crate::tray::{copy_text, tray_data};
@@ -86,7 +86,10 @@ impl Alerts {
                 .replace(next)
                 .and_then(|before| before.transition(next, options))
             {
-                if feed.visible(options.providers).contains(&provider) {
+                // Active can switch away on the very sample that hits the limit.
+                if (options.providers == Providers::Active && next.used >= 100.)
+                    || feed.visible(options.providers).contains(&provider)
+                {
                     lines.push(format!("{} · {alert}", provider.name()));
                 }
             }
@@ -240,6 +243,42 @@ mod tests {
             .as_deref(),
             Some("Usage limit reached")
         );
+    }
+
+    #[test]
+    fn active_still_reports_the_limit_when_the_tile_switches_away() {
+        let mut feed = Feed::new();
+        let mut alerts = Alerts::default();
+        let mut opts = Options {
+            providers: Providers::Active,
+            last_active: Some(Provider::Claude),
+            exhausted: true,
+            ..Options::defaults()
+        };
+        let sample = |used_percent| {
+            crate::model::Usage::from_windows(
+                100,
+                None,
+                Some(crate::model::LimitWindow {
+                    used_percent,
+                    window_minutes: crate::model::WEEKLY_MINUTES,
+                    resets_at: Some(5000),
+                }),
+            )
+        };
+        feed.codex.usage = Some(sample(20.));
+        feed.claude.usage = Some(sample(99.));
+        feed.sync_active(&mut opts);
+        assert_eq!(feed.visible(opts.providers), [Provider::Claude]);
+        assert!(alerts.observe(&feed, opts).is_none());
+        feed.claude.usage = Some(sample(100.));
+        feed.sync_active(&mut opts);
+        assert_eq!(feed.visible(opts.providers), [Provider::Codex]);
+        assert_eq!(
+            alerts.observe(&feed, opts).as_deref(),
+            Some("Claude · Usage limit reached")
+        );
+        assert!(alerts.observe(&feed, opts).is_none());
     }
 
     #[test]
