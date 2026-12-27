@@ -928,3 +928,53 @@ pub fn flyout(g: &Graphics, app: &Widget, page: Page) -> Hits {
     }
     hits
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LimitWindow, Usage, FIVE_HOUR_MINUTES, WEEKLY_MINUTES};
+    use crate::settings::IconMetric;
+    use crate::taskbar::data::Providers;
+
+    #[test]
+    fn five_hour_exhaustion_shows_credits_even_with_weekly_allowance_left() {
+        let now = now_unix();
+        let window = |used_percent, window_minutes| {
+            Some(LimitWindow {
+                used_percent,
+                window_minutes,
+                resets_at: Some(now + 3600),
+            })
+        };
+        let mut usage = Usage::from_windows(
+            now,
+            window(100., FIVE_HOUR_MINUTES),
+            window(24., WEEKLY_MINUTES),
+        );
+        usage.credits = Some(Credits::Balance(23.5));
+        let mut feed = Feed::new();
+        feed.codex.usage = Some(usage);
+        let mut opts = Options {
+            providers: Providers::Active,
+            credits: true,
+            ..Options::defaults()
+        };
+        for metric in [IconMetric::Auto, IconMetric::Weekly, IconMetric::FiveHour] {
+            opts.codex = metric;
+            assert_eq!(
+                value(&feed.codex, Provider::Codex, opts, true),
+                (None, "23".into())
+            );
+            assert_eq!(
+                value(&feed.codex, Provider::Codex, opts, false),
+                (None, "23.50".into())
+            );
+            assert_eq!(layout(&feed, opts)[0].1.w, 91.);
+        }
+        opts.credits = false;
+        assert_eq!(value(&feed.codex, Provider::Codex, opts, true).0, Some(0));
+        opts.credits = true;
+        feed.codex.usage.as_mut().unwrap().five_hour = window(0., FIVE_HOUR_MINUTES);
+        assert_eq!(value(&feed.codex, Provider::Codex, opts, true).0, Some(100));
+    }
+}
