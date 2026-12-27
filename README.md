@@ -234,6 +234,8 @@ Release builds set `USAGE_TRAY_VERSION` at compile time and publish the same exe
 
 ## Acknowledgements
 
+The taskbar widget is based on [BatTray](https://github.com/MertBak/battray) by **MertBak**. Its design inspired how the tiles display usage, how hover details open and how the settings panel works.
+
 The ChatGPT mark belongs to OpenAI and identifies the Codex account. The Claude mark belongs to Anthropic.
 
 The original notification-area display was inspired by [Bluetooth Battery Monitor](https://www.bluetoothgoodies.com/) from Luculent Systems, LLC. Bluetooth Battery Monitor is © 2017–2026 Luculent Systems, LLC. All Rights Reserved.
