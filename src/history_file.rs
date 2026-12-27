@@ -152,6 +152,10 @@ fn parse_samples(json: &str) -> Option<Vec<HistorySample>> {
         if weekly.is_some() || five_hour.is_some() {
             samples.push(HistorySample {
                 timestamp_ms,
+                credit_balance: entry
+                    .get("CreditBalance")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite() && *value >= 0.0),
                 weekly,
                 five_hour,
             });
@@ -236,6 +240,9 @@ fn serialize_samples(samples: &[HistorySample]) -> String {
         push_window(&mut json, sample.weekly.as_ref());
         json.push_str(",\"FiveHour\":");
         push_window(&mut json, sample.five_hour.as_ref());
+        if let Some(balance) = sample.credit_balance.filter(|v| v.is_finite() && *v >= 0.0) {
+            let _ = write!(json, ",\"CreditBalance\":{balance}");
+        }
         json.push('}');
     }
     json.push(']');
@@ -344,11 +351,13 @@ mod tests {
         let samples = vec![
             HistorySample {
                 timestamp_ms: 1_791_918_125_546,
+                credit_balance: None,
                 weekly: Some(window(21.0, Some(1_792_472_317_546), Some(10_080))),
                 five_hour: None,
             },
             HistorySample {
                 timestamp_ms: 1_791_918_185_569,
+                credit_balance: None,
                 weekly: None,
                 five_hour: Some(HistoryWindow {
                     cycle_average_unavailable: true,
@@ -361,6 +370,26 @@ mod tests {
         assert_eq!(parse_samples(saved), Some(samples));
         assert_eq!(serialize_samples(&[]), "[]");
         assert_eq!(parse_samples("[]"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn optional_balances_round_trip_with_legacy_history() {
+        let json = r#"[
+            {"TimestampUtc":"\/Date(1000)\/","Weekly":{"UsedPercent":100},"CreditBalance":1234.567890},
+            {"TimestampUtc":"\/Date(2000)\/","Weekly":{"UsedPercent":100},"CreditBalance":0},
+            {"TimestampUtc":"\/Date(3000)\/","Weekly":{"UsedPercent":100}},
+            {"TimestampUtc":"\/Date(4000)\/","Weekly":{"UsedPercent":100},"CreditBalance":null},
+            {"TimestampUtc":"\/Date(5000)\/","Weekly":{"UsedPercent":100},"CreditBalance":-1},
+            {"TimestampUtc":"\/Date(6000)\/","Weekly":{"UsedPercent":100},"CreditBalance":"unknown"}
+        ]"#;
+        let samples = parse_samples(json).unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.credit_balance).collect::<Vec<_>>(),
+            [Some(1234.567890), Some(0.0), None, None, None, None]
+        );
+        let saved = serialize_samples(&samples);
+        assert_eq!(saved.matches("CreditBalance").count(), 2);
+        assert_eq!(parse_samples(&saved), Some(samples));
     }
 
     #[test]
@@ -398,6 +427,7 @@ mod tests {
             parse_samples(json),
             Some(vec![HistorySample {
                 timestamp_ms: 1_793_713_771_000,
+                credit_balance: None,
                 weekly: Some(HistoryWindow {
                     is_imported: true,
                     ..window(32.0, None, Some(10_080))
@@ -425,6 +455,7 @@ mod tests {
             parse_samples(json),
             Some(vec![HistorySample {
                 timestamp_ms: 6_000,
+                credit_balance: None,
                 weekly: Some(window(0.0, None, Some(10_080))),
                 five_hour: None,
             }])

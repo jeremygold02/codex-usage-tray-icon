@@ -464,6 +464,30 @@ pub fn render(
         y += card_height;
     }
 
+    if let Some(credits) = &view.credits {
+        y += px(8.0);
+        let row = Rect::new(left + px(4.0), y, inner - px(8.0), px(24.0));
+        if paint {
+            g.text(
+                "Codex credits",
+                &fonts.count,
+                theme.muted,
+                row,
+                Align::Near,
+                Align::Center,
+            );
+            g.text(
+                credits,
+                &fonts.heading,
+                theme.text,
+                row,
+                Align::Far,
+                Align::Center,
+            );
+        }
+        y += row.h;
+    }
+
     if let Some(status) = &view.status {
         y += px(10.0);
         let status_width = inner - px(4.0);

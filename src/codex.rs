@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::model::{
-    LimitSet, LimitWindow, RedemptionOutcome, ResetCredit, Usage, FIVE_HOUR_MINUTES, WEEKLY_MINUTES,
+    Credits, LimitSet, LimitWindow, RedemptionOutcome, ResetCredit, Usage, FIVE_HOUR_MINUTES,
+    WEEKLY_MINUTES,
 };
 use crate::timefmt::now_unix;
 
@@ -26,6 +27,7 @@ const KILL_TIMEOUT: Duration = Duration::from_millis(1_000);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_ERROR_DETAIL_CHARS: usize = 160;
 const MAX_PACKAGE_SEARCH_DEPTH: usize = 6;
+const RATE_LIMIT_FALLBACK_SECONDS: u64 = 300;
 
 #[derive(Debug, PartialEq)]
 enum FetchError {
@@ -80,21 +82,58 @@ impl FetchError {
 
 /// Fetches current usage, or a user-facing description of why it failed.
 pub fn fetch_usage() -> Result<Usage, String> {
+    read_usage().map_err(|(error, _)| error.message())
+}
+
+/// Only a rate-limited request returns a delay. Other failures keep the
+/// taskbar's normal retry policy.
+pub fn fetch_for_taskbar() -> Result<Usage, Option<u64>> {
+    read_usage().map_err(|(_, delay)| delay)
+}
+
+fn read_usage() -> Result<Usage, (FetchError, Option<u64>)> {
     let attempted_at = now_unix();
-    execute(&json!({ "id": REQUEST_ID, "method": "account/rateLimits/read" }))
-        .and_then(|response| parse_rate_limits(&response, attempted_at))
-        .map_err(|error| error.message())
+    let response = execute(&json!({ "id": REQUEST_ID, "method": "account/rateLimits/read" }))
+        .map_err(|error| (error, None))?;
+    parse_rate_limits(&response, attempted_at)
+        .map_err(|error| (error, response.get("error").and_then(rate_limit_delay)))
+}
+
+/// Only used when the user enables account labels in the taskbar details.
+pub fn account_email() -> Option<String> {
+    let response = execute(&json!({
+        "id": REQUEST_ID,
+        "method": "account/read",
+        "params": { "refreshToken": false }
+    }))
+    .ok()?;
+    response["result"]["account"]["email"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Asks Codex to use a banked reset. Repeating a call with the same
 /// idempotency key cannot spend a second credit.
 pub fn consume_reset_credit(credit_id: &str, idempotency_key: &str) -> RedemptionOutcome {
+    redeem_with_cooldown(credit_id, idempotency_key).0
+}
+
+pub fn redeem_with_cooldown(
+    credit_id: &str,
+    idempotency_key: &str,
+) -> (RedemptionOutcome, Option<u64>) {
     if credit_id.trim().is_empty() {
-        return RedemptionOutcome::Failed("The reset credit did not include an ID.".to_string());
+        return (
+            RedemptionOutcome::Failed("The reset credit did not include an ID.".to_string()),
+            None,
+        );
     }
     if idempotency_key.trim().is_empty() {
-        return RedemptionOutcome::Failed(
-            "The reset request did not include an idempotency key.".to_string(),
+        return (
+            RedemptionOutcome::Failed(
+                "The reset request did not include an idempotency key.".to_string(),
+            ),
+            None,
         );
     }
     let request = json!({
@@ -103,8 +142,14 @@ pub fn consume_reset_credit(credit_id: &str, idempotency_key: &str) -> Redemptio
         "params": { "idempotencyKey": idempotency_key, "creditId": credit_id }
     });
     match execute(&request) {
-        Ok(response) => parse_redemption(&response),
-        Err(error) => RedemptionOutcome::Failed(error.redemption_message().to_string()),
+        Ok(response) => (
+            parse_redemption(&response),
+            response.get("error").and_then(rate_limit_delay),
+        ),
+        Err(error) => (
+            RedemptionOutcome::Failed(error.redemption_message().to_string()),
+            None,
+        ),
     }
 }
 
@@ -399,6 +444,10 @@ fn parse_rate_limits(response: &Value, attempted_at: i64) -> Result<Usage, Fetch
         additional_limits: limits_by_id
             .map(parse_additional_limits)
             .unwrap_or_default(),
+        credits: [direct_limits, mapped_limits]
+            .into_iter()
+            .flatten()
+            .find_map(parse_credits),
         resets: reset_credits
             .map(parse_available_resets)
             .unwrap_or_default(),
@@ -408,6 +457,18 @@ fn parse_rate_limits(response: &Value, attempted_at: i64) -> Result<Usage, Fetch
             .and_then(|count| usize::try_from(count).ok()),
         plan_type,
     })
+}
+
+pub(crate) fn parse_credits(limits: &Map<String, Value>) -> Option<Credits> {
+    let credits = limits.get("credits")?.as_object()?;
+    if credits.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return Some(Credits::Unlimited);
+    }
+    let balance = credits.get("balance")?;
+    let amount = balance
+        .as_f64()
+        .or_else(|| balance.as_str()?.trim().parse::<f64>().ok())?;
+    (amount.is_finite() && amount >= 0.0).then_some(Credits::Balance(amount))
 }
 
 /// Every limit except the account's own "codex" entry, ordered by name.
@@ -513,6 +574,95 @@ fn from_rpc_error(error: &Map<String, Value>) -> FetchError {
     }
 }
 
+/// Read the RPC error before the display message is shortened. An ordinary
+/// failure to read "rate limits" is not itself evidence of throttling.
+fn rate_limit_delay(error: &Value) -> Option<u64> {
+    let mut limited = false;
+    let mut delay = None;
+    let data = &error["data"];
+    for source in [error, data, &data["response"], &data["error"]] {
+        let Some(fields) = source.as_object() else {
+            continue;
+        };
+        let headers = source["headers"].as_object().into_iter().flatten();
+        for (key, value) in fields.iter().chain(headers) {
+            match key.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+                "retryafter" | "retryafterseconds" | "retryaftersecs" => {
+                    let seconds = integer(value)
+                        .and_then(valid_retry_seconds)
+                        .or_else(|| retry_seconds(value.as_str()?));
+                    delay = delay.max(seconds);
+                }
+                "code" | "type" | "kind" | "status" | "statuscode" | "httpstatus"
+                | "httpstatuscode" | "message" | "data" => {
+                    limited |= integer(value) == Some(429);
+                    let Some(text) = value.as_str() else { continue };
+                    let text = text.to_ascii_lowercase();
+                    limited |= is_rate_limit_message(&text);
+                    for marker in [
+                        "retry-after",
+                        "retry after",
+                        "retry_after",
+                        "retry in",
+                        "try again in",
+                    ] {
+                        if let Some((_, hint)) = text.split_once(marker) {
+                            delay = delay.max(retry_seconds(hint));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    limited.then_some(delay.unwrap_or(RATE_LIMIT_FALLBACK_SECONDS))
+}
+
+fn is_rate_limit_message(text: &str) -> bool {
+    let compact = text.replace([' ', '-', '_'], "");
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "429")
+        || compact == "ratelimit"
+        || [
+            "toomanyrequests",
+            "ratelimited",
+            "ratelimithit",
+            "ratelimitexceeded",
+            "ratelimitreached",
+            "ratelimiterror",
+        ]
+        .iter()
+        .any(|phrase| compact.contains(phrase))
+}
+
+fn valid_retry_seconds(seconds: i64) -> Option<u64> {
+    (1..=i64::from(i32::MAX))
+        .contains(&seconds)
+        .then_some(seconds as u64)
+}
+
+fn retry_seconds(hint: &str) -> Option<u64> {
+    let hint = hint.trim_start_matches([' ', ':', '=', '"']);
+    let digits = hint
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(hint.len());
+    let (number, tail) = hint.split_at(digits);
+    if tail
+        .strip_prefix('.')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let unit = tail
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()?;
+    if !matches!(unit, "" | "s" | "sec" | "secs" | "second" | "seconds") {
+        return None;
+    }
+    valid_retry_seconds(number.parse().ok()?)
+}
+
 fn is_authentication_message(message: &str) -> bool {
     let lower = message.to_lowercase();
     [
@@ -562,6 +712,39 @@ mod tests {
 
     fn parse(json: &str) -> Result<Usage, FetchError> {
         parse_rate_limits(&serde_json::from_str(json).unwrap(), 1_783_700_000)
+    }
+
+    #[test]
+    fn account_credits_are_independent_of_resets_and_auxiliary_models() {
+        let mut response = json!({
+            "rateLimits": {"primary":{"windowDurationMins":300,"usedPercent":12}},
+            "rateLimitsByLimitId": {"other":{"credits":{"balance":"333"}}},
+            "rateLimitResetCredits":{"availableCount":4}
+        });
+        let read = |v: &Value| parse_rate_limits(v, 1).unwrap().credits;
+        assert_eq!(read(&response), None);
+        response["rateLimitsByLimitId"]["codex"] = json!({"credits":{"balance":0}});
+        assert_eq!(read(&response), Some(Credits::Balance(0.0)));
+        response["rateLimits"]["credits"] = json!({"balance":"1234.5678900000"});
+        let usage = parse_rate_limits(&response, 1).unwrap();
+        assert_eq!(usage.reset_count, Some(4));
+        assert_eq!(usage.credits.unwrap().label(false), "1,234.57");
+        assert_eq!(usage.credits.unwrap().label(true), "1,234");
+        response["rateLimits"]["credits"] = json!({"unlimited":true,"balance":null});
+        assert_eq!(read(&response), Some(Credits::Unlimited));
+        response["rateLimitsByLimitId"] = Value::Null;
+        for invalid in [
+            json!(null),
+            json!("NaN"),
+            json!("inf"),
+            json!(-1),
+            json!(""),
+        ] {
+            response["rateLimits"]["credits"] = json!({"balance": invalid});
+            assert_eq!(read(&response), None);
+        }
+        assert_eq!(Credits::Balance(0.0).label(false), "0");
+        assert_eq!(Credits::Balance(0.001).label(true), "<0.01");
     }
 
     #[test]
@@ -727,6 +910,54 @@ mod tests {
             parse(r#"{"id":2,"error":{"code":-1}}"#),
             Err(FetchError::RequestRejected(None))
         );
+    }
+
+    #[test]
+    fn taskbar_rate_limits_use_rpc_delays_or_a_five_minute_fallback() {
+        for (error, seconds) in [
+            (json!({"code":429}), 300),
+            (json!({"code":"TooManyRequests","retryAfter":"45s"}), 45),
+            (
+                json!({"message":"Too many requests", "retry_after_seconds":45}),
+                45,
+            ),
+            (
+                json!({"data":{"statusCode":"429", "retryAfterSeconds":"680"}}),
+                680,
+            ),
+            (
+                json!({"data":{"response":{"status":429,"headers":{"Retry-After":"900"}}}}),
+                900,
+            ),
+            (
+                json!({"code":-32603,"message":"HTTP 429, Retry-After: 120"}),
+                120,
+            ),
+            (
+                json!({"message":"Rate limit exceeded. Please try again in 18s."}),
+                18,
+            ),
+            (
+                json!({"data":{"code":"rate_limit_exceeded","retry_after":-1}}),
+                300,
+            ),
+            (json!({"message":"Rate limited. Retry after 50ms"}), 300),
+            (json!({"message":"HTTP 429. Retry after 1.5 seconds"}), 300),
+        ] {
+            assert_eq!(rate_limit_delay(&error), Some(seconds), "{error}");
+        }
+    }
+
+    #[test]
+    fn ordinary_usage_errors_do_not_start_a_taskbar_cooldown() {
+        for error in [
+            json!({"message":"Failed to read rate limits"}),
+            json!({"message":"Not logged in","code":401}),
+            json!({"code":-4290, "message":"request 4290 failed"}),
+            json!({"data":{"status":503,"retryAfter":60}}),
+        ] {
+            assert_eq!(rate_limit_delay(&error), None, "{error}");
+        }
     }
 
     #[test]

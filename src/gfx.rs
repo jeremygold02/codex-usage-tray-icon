@@ -419,6 +419,30 @@ impl Graphics {
         }
     }
 
+    /// Draw a monochrome, top-down 64px icon in the current theme.
+    pub fn monochrome_icon(&self, alpha: &[u8; 64 * 64], ink: u32, rect: Rect) {
+        let mut pixels = [0u32; 64 * 64];
+        for (pixel, &opacity) in pixels.iter_mut().zip(alpha) {
+            *pixel = u32::from(opacity) << 24 | (ink & 0x00ff_ffff);
+        }
+        // SAFETY: the pixels outlive the bitmap, which is drawn synchronously
+        // and dropped before this function returns.
+        unsafe {
+            let mut bitmap = null_mut();
+            if GdipCreateBitmapFromScan0(
+                64,
+                64,
+                64 * 4,
+                PIXEL_FORMAT_32BPP_ARGB,
+                pixels.as_mut_ptr().cast(),
+                &mut bitmap,
+            ) == STATUS_OK
+            {
+                self.icon(&IconBitmap(bitmap), rect);
+            }
+        }
+    }
+
     /// Draws one line of text aligned within `rect`. A zero width or height
     /// leaves that dimension unbounded.
     pub fn text(
@@ -596,6 +620,142 @@ pub fn render_text_icon(text: &str, background: Option<u32>, foreground: u32) ->
         let status = GdipCreateHICONFromBitmap(bitmap, &mut icon);
         GdipDisposeImage(bitmap.cast());
         (status == STATUS_OK && !icon.is_null()).then_some(icon)
+    }
+}
+
+/// Average each two-by-two block in premultiplied space so translucent
+/// edges retain their color. Sum two channels at a time in 16-bit lanes.
+fn reduce_layer(source: &[u32], target: &mut [u32], width: usize) {
+    const MASK: u32 = 0x00ff_00ff;
+    for (rows, dest) in source
+        .chunks_exact(4 * width)
+        .zip(target.chunks_exact_mut(width))
+    {
+        let (top, bottom) = rows.split_at(2 * width);
+        for ((a, b), pixel) in top.chunks_exact(2).zip(bottom.chunks_exact(2)).zip(dest) {
+            let average = |shift: u32| {
+                let pair = |c: u32| (c >> shift) & MASK;
+                let sum = pair(a[0]) + pair(a[1]) + pair(b[0]) + pair(b[1]);
+                ((sum + 0x0002_0002) >> 2) & MASK
+            };
+            *pixel = average(0) | (average(8) << 8);
+        }
+    }
+}
+
+/// Supersample before compositing the layered window.
+/// The drawing closure works in logical pixels, including its font sizes.
+pub fn paint_layer(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    width: i32,
+    height: i32,
+    scale: f32,
+    paint: impl FnOnce(&Graphics),
+) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        GdipScaleWorldTransform, MatrixOrderAppend, TextRenderingHintAntiAlias,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+    const PARGB: i32 = 0x000E_200B;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let count = width as usize * height as usize;
+    // Give small type and thin symbols on 96-DPI tiles and tooltips more
+    // coverage samples without multiplying the cost of the animated panel.
+    let factor = if scale < 1.2 && height <= 128 { 4 } else { 2 };
+    let mut source = vec![0u32; (factor * factor) as usize * count];
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: source holds factor² pixels per DIB pixel until both GDI+ objects
+    // are released. The 32-bit top-down DIB has no scanline padding.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let mut pixels = null_mut();
+        let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+        let mut bitmap = null_mut();
+        let mut painted = false;
+        if !dib.is_null()
+            && !pixels.is_null()
+            && GdipCreateBitmapFromScan0(
+                width * factor,
+                height * factor,
+                width * factor * 4,
+                PARGB,
+                source.as_mut_ptr().cast(),
+                &mut bitmap,
+            ) == STATUS_OK
+        {
+            let mut graphics = null_mut();
+            let status = GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics);
+            if let Some(g) = Graphics::configured(status, graphics) {
+                // Grayscale antialiasing works on both opaque and clear tiles.
+                GdipSetTextRenderingHint(g.0, TextRenderingHintAntiAlias);
+                let scaled = scale * factor as f32;
+                GdipScaleWorldTransform(g.0, scaled, scaled, MatrixOrderAppend);
+                paint(&g);
+                painted = true;
+            }
+            GdipDisposeImage(bitmap.cast());
+        }
+        if painted {
+            if factor == 4 {
+                let mut half = vec![0u32; 4 * count];
+                reduce_layer(&source, &mut half, 2 * width as usize);
+                source = half;
+            }
+            reduce_layer(
+                &source,
+                std::slice::from_raw_parts_mut(pixels.cast(), count),
+                width as usize,
+            );
+            let old = SelectObject(dc, dib);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            painted = UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                null(),
+                &SIZE {
+                    cx: width,
+                    cy: height,
+                },
+                dc,
+                &POINT::default(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0;
+            SelectObject(dc, old);
+        }
+        if !dib.is_null() {
+            DeleteObject(dib);
+        }
+        DeleteDC(dc);
+        painted
     }
 }
 
@@ -820,6 +980,33 @@ pub mod tests {
             .join("target")
             .join("samples")
             .join(name)
+    }
+
+    #[test]
+    fn layer_reduction_preserves_alpha_and_keeps_color_channels_separate() {
+        let mut layer = [0; 4];
+        let white = 0xffff_ffff;
+        let dim = 0x8020_4080;
+        let samples = [
+            white,
+            white,
+            0,
+            0,
+            white,
+            white,
+            0,
+            dim,
+            0xffff_0000,
+            0xff00_ff00,
+            dim,
+            dim,
+            0xff00_00ff,
+            0,
+            dim,
+            dim,
+        ];
+        reduce_layer(&samples, &mut layer, 2);
+        assert_eq!(layer, [white, 0x2008_1020, 0xbf40_4040, dim]);
     }
 
     #[test]

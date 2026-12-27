@@ -31,8 +31,10 @@ use std::sync::Arc;
 use crate::history::{HistoryStore, RETENTION_DAYS};
 use crate::model::Usage;
 
+pub(crate) use event::recent_usage;
 #[cfg(test)]
 use scan::Stopwatch;
+pub(crate) use scan::{is_log_name, open_shared};
 pub use scan::{scan, ScanBudget, ScanOutcome, ScanRequest, ScanState, SystemStopwatch};
 
 /// An unfinished import waits this long after an attempt began before the

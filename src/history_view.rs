@@ -15,20 +15,22 @@ const TICK_STEPS_MINUTES: [i64; 13] = [
 /// The chart never shows more tick intervals than this, however wide it is.
 const MAX_TICK_INTERVALS: usize = 8;
 
-/// Weekly usage observed during one local calendar day.
+/// Weekly allowance and credits observed during one local calendar day.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DailyUsageDay {
     pub date: LocalDate,
     /// Percentage points used during the day, or `None` when no usable
     /// interval was observed. Can exceed 100 across several reset cycles.
     pub used_percent: Option<f64>,
+    /// Credits observed to have been spent that day, independently of quota.
+    pub credits_used: Option<f64>,
     /// Hours of the day that the counted intervals cover.
     pub coverage_hours: f64,
     /// True unless the counted intervals cover the whole day so far.
     pub partial: bool,
 }
 
-/// Weekly usage on each of the seven local calendar days ending today,
+/// Usage on each of the seven local calendar days ending today,
 /// oldest first. An interval counts only when it lies within one day and one
 /// cycle and lasts at most two hours: across midnight, a reset, a plan
 /// change or a longer gap, its usage cannot be assigned to a day reliably.
@@ -38,26 +40,22 @@ pub fn daily_usage(samples: &[HistorySample], now: i64, zone: &TimeZone) -> [Dai
     let mut days: [DailyUsageDay; 7] = std::array::from_fn(|day| DailyUsageDay {
         date: first_day.plus_days(day as i64),
         used_percent: None,
+        credits_used: None,
         coverage_hours: 0.0,
         partial: true,
     });
     let first_ms = zone.to_utc(LocalTime::midnight(first_day));
     let mut used = [0.0; 7];
+    let mut balance = None;
     for pair in samples.windows(2) {
-        let (Some(before), Some(after)) = (pair[0].narrowed(true), pair[1].narrowed(true)) else {
-            continue;
-        };
-        if before.window.window_minutes != after.window.window_minutes
-            || after.is_reset_from(&before)
-        {
-            continue;
-        }
+        let (before, after) = (&pair[0], &pair[1]);
         let elapsed = hours_between(after.timestamp_ms, before.timestamp_ms);
         if elapsed <= 0.0
             || elapsed > MAX_CONTINUOUS_HOURS
             || after.timestamp_ms <= first_ms
             || after.timestamp_ms > now_ms
         {
+            balance = None;
             continue;
         }
         // The timing of an increase across midnight is unknown. Only
@@ -68,8 +66,44 @@ pub fn daily_usage(samples: &[HistorySample], now: i64, zone: &TimeZone) -> [Dai
             .ok()
             .filter(|&day| same_day && day < days.len())
         else {
+            balance = None;
             continue;
         };
+
+        // The original tray can interleave balance-free readings with the
+        // widget's observations. Never interpret a missing balance as zero,
+        // and never bridge a reset, a changed set of limits or a long gap.
+        if let Some(value) = before.credit_balance {
+            // Concurrent sessions often repeat a cached higher balance. Only
+            // a live reading can confirm a top-up during an observed interval.
+            let replay = balance.is_some_and(|(time, previous)| {
+                value > previous
+                    && hours_between(before.timestamp_ms, time) <= MAX_CONTINUOUS_HOURS
+                    && before
+                        .weekly
+                        .iter()
+                        .chain(&before.five_hour)
+                        .all(|w| w.is_imported)
+            });
+            if !replay {
+                balance = Some((before.timestamp_ms, value));
+            }
+        }
+        if balance.is_some() && !same_credit_cycle(before, after) {
+            balance = None;
+        }
+        if let (Some((time, start)), Some(end)) = (balance, after.credit_balance) {
+            if hours_between(after.timestamp_ms, time) <= MAX_CONTINUOUS_HOURS && end <= start {
+                *days[day].credits_used.get_or_insert(0.0) += start - end;
+            }
+        }
+
+        let (Some(before), Some(after)) = (before.narrowed(true), after.narrowed(true)) else {
+            continue;
+        };
+        if !after.same_cycle_as(&before) {
+            continue;
+        }
         let percentages = [before.window.used_percent, after.window.used_percent];
         if percentages
             .iter()
@@ -92,22 +126,50 @@ pub fn daily_usage(samples: &[HistorySample], now: i64, zone: &TimeZone) -> [Dai
     days
 }
 
-/// The line shown beneath the daily bars for the selected day, such as
-/// `Fri, Oct 9 · Observed: 12.5% used · Partial coverage`, in the user's locale.
+fn same_credit_cycle(before: &HistorySample, after: &HistorySample) -> bool {
+    [true, false].into_iter().all(|weekly| {
+        match (before.narrowed(weekly), after.narrowed(weekly)) {
+            (Some(first), Some(last)) => {
+                last.same_cycle_as(&first)
+                    && first.window.reset_at_ms.is_some() == last.window.reset_at_ms.is_some()
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    })
+}
+
+/// The selected local day and its observed usage, in the user's locale.
 pub fn format_daily_usage_detail(day: &DailyUsageDay) -> String {
     format!(
         "{} \u{b7} {}",
         format_date(day.date, "ddd, MMM d"),
-        daily_usage_text(day.used_percent, day.partial, &decimal_separator())
+        daily_usage_text(day.used_percent, day.credits_used, &decimal_separator())
     )
 }
 
-fn daily_usage_text(used_percent: Option<f64>, partial: bool, separator: &str) -> String {
-    let Some(used) = used_percent else {
-        return "Usage unavailable".to_string();
-    };
-    let value = if used > 0.0 && used < 0.001 {
-        "<0.001".to_string()
+fn daily_usage_text(
+    used_percent: Option<f64>,
+    credits_used: Option<f64>,
+    separator: &str,
+) -> String {
+    if let Some(credits) = credits_used.filter(|&credits| credits > 0.0 || used_percent.is_none()) {
+        let amount = daily_amount(credits, separator);
+        let unit = if amount == "1" { "credit" } else { "credits" };
+        if let Some(used) = used_percent.filter(|&used| used > 0.0) {
+            return format!("{}% used · {amount} {unit}", daily_amount(used, separator));
+        }
+        return format!("{amount} {unit} used");
+    }
+    match used_percent {
+        Some(used) => format!("{}% used", daily_amount(used, separator)),
+        None => "Usage unavailable".to_string(),
+    }
+}
+
+fn daily_amount(used: f64, separator: &str) -> String {
+    if used > 0.0 && used < 0.001 {
+        format!("<0{separator}001")
     } else {
         // Up to three decimals without trailing zeros.
         let thousandths = (used * 1_000.0).round().max(0.0) as u64;
@@ -116,13 +178,7 @@ fn daily_usage_text(used_percent: Option<f64>, partial: bool, separator: &str) -
             "" => (thousandths / 1_000).to_string(),
             decimals => format!("{}{separator}{decimals}", thousandths / 1_000),
         }
-    };
-    let coverage = if partial {
-        " \u{b7} Partial coverage"
-    } else {
-        ""
-    };
-    format!("Observed: {value}% used{coverage}")
+    }
 }
 
 /// The readings the history chart plots for one window.
@@ -295,6 +351,7 @@ mod tests {
     fn weekly_reading(timestamp_ms: i64, used: f64, reset_at_ms: Option<i64>) -> HistorySample {
         HistorySample {
             timestamp_ms,
+            credit_balance: None,
             weekly: Some(window(used, reset_at_ms, WEEKLY_MINUTES)),
             five_hour: None,
         }
@@ -303,6 +360,13 @@ mod tests {
     /// A weekly reading at a time in Unix seconds, without a reset deadline.
     fn sample(timestamp: i64, used: f64) -> HistorySample {
         weekly_reading(timestamp * 1_000, used, None)
+    }
+
+    fn with_balance(timestamp: i64, used: f64, balance: f64) -> HistorySample {
+        HistorySample {
+            credit_balance: Some(balance),
+            ..sample(timestamp, used)
+        }
     }
 
     fn with_reset(mut sample: HistorySample, reset: i64) -> HistorySample {
@@ -433,6 +497,102 @@ mod tests {
     }
 
     #[test]
+    fn credit_drops_count_independently_of_limits_and_ignore_topups() {
+        let zone = TimeZone::utc();
+        let readings = [
+            with_balance(NOW - 5 * MINUTE, 100.0, 25.0),
+            sample(NOW - 4 * MINUTE, 100.0),
+            with_balance(NOW - 3 * MINUTE, 100.0, 12.5),
+            with_balance(NOW - 2 * MINUTE, 100.0, 32.5),
+            with_balance(NOW - MINUTE, 100.0, 29.5),
+            sample(NOW, 100.0),
+        ];
+        let today = &daily_usage(&readings, NOW, &zone)[6];
+        assert_eq!(today.used_percent, Some(0.0));
+        assert_eq!(today.credits_used, Some(15.5));
+        assert_eq!(
+            daily_usage(&readings[..2], NOW, &zone)[6].credits_used,
+            None
+        );
+
+        let mut mixed = [
+            with_balance(NOW - MINUTE, 75.0, 20.0),
+            with_balance(NOW, 78.0, 18.5),
+        ];
+        let today = &daily_usage(&mixed, NOW, &zone)[6];
+        assert_eq!(today.used_percent, Some(3.0));
+        assert_eq!(today.credits_used, Some(1.5));
+        for sample in &mut mixed {
+            sample.weekly = None;
+            sample.five_hour = Some(window(100.0, None, FIVE_HOUR_MINUTES));
+        }
+        let today = &daily_usage(&mixed, NOW, &zone)[6];
+        assert_eq!(today.used_percent, None);
+        assert_eq!(today.credits_used, Some(1.5));
+    }
+
+    #[test]
+    fn replayed_credit_balances_do_not_count_the_same_spending_twice() {
+        let mut samples = [
+            with_balance(NOW - 5 * MINUTE, 100.0, 25.0),
+            with_balance(NOW - 4 * MINUTE, 100.0, 12.5),
+            with_balance(NOW - 3 * MINUTE, 100.0, 25.0),
+            with_balance(NOW - 2 * MINUTE, 100.0, 12.5),
+            with_balance(NOW - MINUTE, 100.0, 25.0),
+            with_balance(NOW, 100.0, 10.0),
+        ];
+        for sample in &mut samples[1..5] {
+            sample.weekly.as_mut().unwrap().is_imported = true;
+        }
+        let days = daily_usage(&samples, NOW, &TimeZone::utc());
+        assert_eq!(days[6].credits_used, Some(15.0));
+        // A live top-up is authoritative and establishes a new balance.
+        samples[4].weekly.as_mut().unwrap().is_imported = false;
+        let days = daily_usage(&samples, NOW, &TimeZone::utc());
+        assert_eq!(days[6].credits_used, Some(27.5));
+    }
+
+    #[test]
+    fn balances_do_not_span_midnight_stale_gaps_or_changed_limits() {
+        let zone = TimeZone::utc();
+        let midnight = utc_ms(2026, 10, 9, 0, 0) / 1_000;
+        let first = with_balance(NOW - MINUTE, 100.0, 25.0);
+        let last = with_balance(NOW, 100.0, 10.0);
+        let mut other_plan = last;
+        other_plan.weekly.as_mut().unwrap().window_minutes = Some(1_440);
+        for readings in [
+            [
+                with_balance(midnight - MINUTE, 100.0, 25.0),
+                with_balance(midnight, 100.0, 10.0),
+            ],
+            [with_balance(NOW - 3 * HOUR, 100.0, 25.0), last],
+            [
+                with_reset(first, NOW + DAY),
+                with_reset(last, NOW + 2 * DAY),
+            ],
+            [first, with_balance(NOW, 1.0, 10.0)],
+            [first, other_plan],
+        ] {
+            assert!(daily_usage(&readings, NOW, &zone)
+                .iter()
+                .all(|day| day.credits_used.is_none()));
+        }
+        let gap = [
+            with_balance(NOW - 3 * HOUR, 100.0, 25.0),
+            sample(NOW - HOUR, 100.0),
+            last,
+        ];
+        assert_eq!(daily_usage(&gap, NOW, &zone)[6].credits_used, None);
+
+        let mut pair = [first, last];
+        pair[0].five_hour = Some(window(100.0, None, FIVE_HOUR_MINUTES));
+        pair[1].five_hour = Some(window(0.0, None, FIVE_HOUR_MINUTES));
+        let today = &daily_usage(&pair, NOW, &zone)[6];
+        assert_eq!(today.used_percent, Some(0.0));
+        assert_eq!(today.credits_used, None);
+    }
+
+    #[test]
     fn daily_coverage_follows_the_length_of_the_local_day() {
         // Clocks go back on November 1, 2026, which makes that day 25 hours long.
         let zone = eastern();
@@ -466,50 +626,36 @@ mod tests {
     }
 
     #[test]
-    fn daily_details_read_like_the_existing_popup() {
-        assert_eq!(daily_usage_text(None, true, "."), "Usage unavailable");
-        assert_eq!(daily_usage_text(Some(0.0), false, "."), "Observed: 0% used");
+    fn daily_details_show_spending_without_coverage_boilerplate() {
+        assert_eq!(daily_usage_text(None, None, "."), "Usage unavailable");
+        assert_eq!(daily_usage_text(Some(0.0), None, "."), "0% used");
+        assert_eq!(daily_usage_text(Some(12.5), Some(0.0), "."), "12.5% used");
+        assert_eq!(daily_usage_text(Some(12.5), None, ","), "12,5% used");
+        assert_eq!(daily_usage_text(Some(1.0 / 3.0), None, "."), "0.333% used");
+        assert_eq!(daily_usage_text(Some(2.0005), None, "."), "2.001% used");
+        assert_eq!(daily_usage_text(Some(0.0004), None, "."), "<0.001% used");
+        assert_eq!(daily_usage_text(Some(130.0), None, "."), "130% used");
+        assert_eq!(daily_usage_text(Some(5.04), None, "."), "5.04% used");
         assert_eq!(
-            daily_usage_text(Some(12.5), true, "."),
-            "Observed: 12.5% used \u{b7} Partial coverage"
+            daily_usage_text(Some(0.0), Some(12.5), "."),
+            "12.5 credits used"
         );
+        assert_eq!(daily_usage_text(None, Some(1.0), "."), "1 credit used");
         assert_eq!(
-            daily_usage_text(Some(12.5), false, ","),
-            "Observed: 12,5% used"
-        );
-        assert_eq!(
-            daily_usage_text(Some(1.0 / 3.0), false, "."),
-            "Observed: 0.333% used"
-        );
-        assert_eq!(
-            daily_usage_text(Some(2.0005), false, "."),
-            "Observed: 2.001% used"
-        );
-        assert_eq!(
-            daily_usage_text(Some(0.0004), false, "."),
-            "Observed: <0.001% used"
-        );
-        assert_eq!(
-            daily_usage_text(Some(130.0), false, "."),
-            "Observed: 130% used"
-        );
-        assert_eq!(
-            daily_usage_text(Some(5.04), false, "."),
-            "Observed: 5.04% used"
+            daily_usage_text(Some(2.0), Some(3.1), ","),
+            "2% used · 3,1 credits"
         );
 
         let day = DailyUsageDay {
             date: LocalDate::from_ymd(2026, 10, 9),
             used_percent: Some(4.0),
+            credits_used: None,
             coverage_hours: 2.0,
             partial: true,
         };
         assert_eq!(
             format_daily_usage_detail(&day),
-            format!(
-                "{} \u{b7} Observed: 4% used \u{b7} Partial coverage",
-                format_date(day.date, "ddd, MMM d")
-            )
+            format!("{} \u{b7} 4% used", format_date(day.date, "ddd, MMM d"))
         );
         let unavailable = DailyUsageDay {
             used_percent: None,
@@ -525,6 +671,7 @@ mod tests {
             sample(NOW - 8 * DAY, 10.0),
             HistorySample {
                 timestamp_ms: (NOW - 10 * DAY) * 1_000,
+                credit_balance: None,
                 weekly: None,
                 five_hour: Some(window(20.0, None, FIVE_HOUR_MINUTES)),
             },
@@ -698,6 +845,7 @@ mod tests {
                     let window = Some(window(used, Some(reset * 1_000), minutes));
                     HistorySample {
                         timestamp_ms: timestamp * 1_000,
+                        credit_balance: None,
                         weekly: window.filter(|_| weekly),
                         five_hour: window.filter(|_| !weekly),
                     }

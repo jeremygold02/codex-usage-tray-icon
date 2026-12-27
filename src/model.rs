@@ -19,6 +19,44 @@ impl LimitWindow {
     }
 }
 
+/// Account credits are a separate balance from banked limit resets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Credits {
+    Balance(f64),
+    Unlimited,
+}
+
+impl Credits {
+    pub fn label(self, compact: bool) -> String {
+        let Self::Balance(amount) = self else {
+            return if compact { "∞" } else { "Unlimited" }.to_string();
+        };
+        if amount > 0.0 && amount < 0.01 {
+            return "<0.01".to_string();
+        }
+        let number = if compact && amount >= 100_000.0 {
+            return format!("{:.1}k", amount / 1_000.0);
+        } else if compact && amount >= 1.0 {
+            format!("{:.0}", amount.floor())
+        } else {
+            format!("{amount:.2}")
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((&number, ""));
+        let mut label = String::new();
+        for (index, digit) in whole.chars().enumerate() {
+            if index > 0 && (whole.len() - index).is_multiple_of(3) {
+                label.push(',');
+            }
+            label.push(digit);
+        }
+        if !fraction.is_empty() && fraction != "00" {
+            label.push('.');
+            label.push_str(fraction);
+        }
+        label
+    }
+}
+
 /// A banked reset the account can still use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResetCredit {
@@ -46,6 +84,7 @@ pub struct Usage {
     pub weekly: Option<LimitWindow>,
     /// Auxiliary limits, ordered by display name.
     pub additional_limits: Vec<LimitSet>,
+    pub credits: Option<Credits>,
     /// Available banked resets, soonest expiry first.
     pub resets: Vec<ResetCredit>,
     pub reset_count: Option<usize>,
@@ -75,10 +114,22 @@ impl Usage {
             five_hour,
             weekly,
             additional_limits: Vec::new(),
+            credits: None,
             resets: Vec::new(),
             reset_count: None,
             plan_type: None,
         }
+    }
+
+    /// Billing mode is not reported. Only switch on a genuinely exhausted,
+    /// unexpired limit, never one that just rounds down to 0% remaining.
+    pub fn exhausted_credits(&self, now: i64) -> Option<Credits> {
+        let credits = self.credits?;
+        [&self.weekly, &self.five_hour]
+            .into_iter()
+            .flatten()
+            .any(|w| w.used_percent >= 100.0 && w.resets_at.is_none_or(|end| end > now))
+            .then_some(credits)
     }
 
     /// The window shown on the tray icon. `Auto` picks whichever has less
@@ -121,6 +172,20 @@ mod tests {
             five_hour.map(|used| window(used, FIVE_HOUR_MINUTES, None)),
             weekly.map(|used| window(used, WEEKLY_MINUTES, None)),
         )
+    }
+
+    #[test]
+    fn balance_replaces_only_an_exhausted_live_limit() {
+        let mut reading = usage(Some(99.97), None);
+        reading.credits = Some(Credits::Balance(23.5));
+        assert_eq!(reading.exhausted_credits(1), None);
+        reading.five_hour = Some(window(100., FIVE_HOUR_MINUTES, Some(10)));
+        assert_eq!(reading.exhausted_credits(9), reading.credits);
+        assert_eq!(reading.exhausted_credits(10), None);
+        reading.weekly = Some(window(100., WEEKLY_MINUTES, None));
+        assert_eq!(reading.exhausted_credits(10), reading.credits);
+        reading.credits = None;
+        assert_eq!(reading.exhausted_credits(10), None);
     }
 
     #[test]

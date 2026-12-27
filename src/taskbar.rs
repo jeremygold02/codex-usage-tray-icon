@@ -1,0 +1,816 @@
+//! Standalone taskbar mode. A hidden host survives Explorer restarts. Only
+//! the two tiles are children of the shell, so they follow taskbar auto-hide.
+mod accounts;
+mod alerts;
+mod anchor;
+mod banked;
+mod data;
+mod dialog;
+mod history;
+mod local;
+mod options;
+mod render;
+mod updates;
+
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+
+use crate::gfx::Rect;
+use crate::ipc::WM_HISTORY_EVENT;
+use crate::settings::ThemeChoice;
+use crate::{startup, update};
+use options::{Animations, Options};
+use render::{Palette, Tab};
+use std::time::Instant;
+use windows_sys::core::PCWSTR;
+use windows_sys::w;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
+};
+use windows_sys::Win32::UI::Shell::{ShellExecuteW, NIN_BALLOONUSERCLICK};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
+    GetCursorPos, GetMessageW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetParent, SetTimer, SetWindowLongW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, GA_PARENT, GWL_STYLE,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
+};
+
+use crate::gfx::{paint_layer, GdiPlus};
+use crate::timefmt::now_unix;
+use anchor::Dock;
+use data::{Feed, Provider};
+use render::{Action, Page};
+
+const HOST: PCWSTR = w!("UsageTaskbar.Host");
+const TILES: PCWSTR = w!("UsageTaskbar.Tiles");
+const TIP: PCWSTR = w!("UsageTaskbar.Tip");
+const PANEL: PCWSTR = w!("UsageTaskbar.Panel");
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TICK_MS: u32 = 400;
+const SPINNER_TIMER: usize = 2;
+const HOVER_SECONDS: f32 = 0.15;
+
+thread_local! {
+    static APP: RefCell<Option<Widget>> = const {RefCell::new(None)};
+}
+
+struct Bar {
+    hwnd: HWND,
+    dock: Dock,
+}
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        // Only destroy our own window, even if Explorer has since restarted.
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl Bar {
+    unsafe fn attach(dock: Dock) -> Option<Self> {
+        let hwnd = create(
+            TILES,
+            WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        SetWindowLongW(hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS) as i32);
+        SetParent(hwnd, dock.parent);
+        let bar = Self { hwnd, dock };
+        (GetAncestor(hwnd, GA_PARENT) == dock.parent).then_some(bar)
+    }
+}
+
+struct Widget {
+    host: HWND,
+    tip: HWND,
+    panel: HWND,
+    bars: Vec<Bar>,
+    docking: anchor::Docking,
+    active: HWND,
+    layout: Vec<(Provider, Rect)>,
+    hover: Option<Provider>,
+    page: Option<Page>,
+    hot: Option<Action>,
+    hits: render::Hits,
+    options: Options,
+    feed: Feed,
+    spinner: Option<Instant>,
+    refresh_hover: Option<(Instant, f32)>,
+    accounts: accounts::Accounts,
+    history: history::History,
+    expanded: Option<Provider>,
+    credit_history: Option<bool>,
+    updates: updates::Updates,
+    staged: Option<update::StagedUpdate>,
+    alerts: alerts::Alerts,
+    status: Option<&'static str>,
+    startup: bool,
+    dark: bool,
+    minute: i64,
+}
+
+pub fn request_exit() {
+    // SAFETY: the distinct host class keeps widget exits separate from tray exits.
+    unsafe {
+        let host = FindWindowW(HOST, null());
+        if !host.is_null() {
+            PostMessageW(host, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+pub fn run(startup: update::Startup) -> Option<update::StagedUpdate> {
+    let _graphics = GdiPlus::start()?;
+    // SAFETY: the host and all UI windows belong to the message-loop thread.
+    unsafe { run_windows(startup) }
+}
+
+unsafe fn create(class: PCWSTR, style: u32) -> HWND {
+    CreateWindowExW(
+        style | WS_EX_TOOLWINDOW,
+        class,
+        w!("Usage taskbar"),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    )
+}
+
+unsafe fn run_windows(startup: update::Startup) -> Option<update::StagedUpdate> {
+    for name in [HOST, TILES, TIP, PANEL] {
+        let class = WNDCLASSW {
+            hInstance: GetModuleHandleW(null()),
+            lpszClassName: name,
+            lpfnWndProc: Some(procedure),
+            hCursor: LoadCursorW(null_mut(), if name == TILES { IDC_HAND } else { IDC_ARROW }),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return None;
+        }
+    }
+    let host = create(HOST, WS_EX_NOACTIVATE);
+    let tip = create(TIP, WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    let panel = create(PANEL, WS_EX_LAYERED);
+    if host.is_null() || tip.is_null() || panel.is_null() {
+        return None;
+    }
+
+    let mut app = Widget {
+        host,
+        tip,
+        panel,
+        bars: Vec::new(),
+        docking: anchor::Docking::new(),
+        active: null_mut(),
+        layout: vec![],
+        hover: None,
+        page: None,
+        hot: None,
+        hits: vec![],
+        options: Options::load(),
+        feed: Feed::new(),
+        spinner: None,
+        refresh_hover: None,
+        accounts: accounts::Accounts::default(),
+        history: history::History::new(),
+        expanded: None,
+        credit_history: None,
+        updates: updates::Updates::new(&startup),
+        staged: None,
+        alerts: alerts::Alerts::default(),
+        status: None,
+        startup: std::env::current_exe().is_ok_and(|path| startup::is_enabled(&path)),
+        dark: ThemeChoice::System.resolve_dark(),
+        minute: 0,
+    };
+    if app.options.hotkey && !register_hotkey(host) {
+        app.options.hotkey = false;
+        app.status = Some("Shortcut in use");
+    }
+    app.tick(false, true);
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    // Explorer may be restarting. The live host and its timer can reattach
+    // the tiles independently of the updater's confirmation deadline.
+    if SetTimer(host, 1, TICK_MS, None) != 0 {
+        if let update::Startup::Updated(confirmation) = startup {
+            confirmation.confirm();
+        }
+    } else {
+        PostQuitMessage(1);
+    }
+    let mut message = MSG::default();
+    while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    let staged = APP
+        .with(|cell| cell.borrow_mut().take())
+        .and_then(|mut app| {
+            if app.options.hotkey {
+                UnregisterHotKey(host, 1);
+            }
+            app.staged.take()
+        });
+    alerts::remove(host);
+    for hwnd in [tip, panel, host] {
+        DestroyWindow(hwnd);
+    }
+    staged
+}
+
+unsafe fn register_hotkey(host: HWND) -> bool {
+    RegisterHotKey(
+        host,
+        1,
+        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+        u32::from(b'U'),
+    ) != 0
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_TIMER
+            | WM_LBUTTONUP
+            | WM_RBUTTONUP
+            | WM_MBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_KEYDOWN
+            | WM_ACTIVATE
+            | WM_CLOSE
+            | WM_HOTKEY
+            | alerts::WM_NOTIFICATION
+            | WM_HISTORY_EVENT
+    ) {
+        // SetWindowPos and ShowWindow can synchronously reenter the procedure.
+        let handled = APP.with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let Some(app) = state.as_mut() else {
+                return false;
+            };
+            let on_bar = app.bars.iter().any(|bar| bar.hwnd == hwnd);
+            match msg {
+                WM_TIMER if hwnd == app.host && wp == SPINNER_TIMER => {
+                    if app.spinner.is_some() || app.refresh_hover.is_some() {
+                        if app.refresh_hover.is_some_and(|(start, _)| {
+                            start.elapsed().as_secs_f32() >= HOVER_SECONDS
+                        }) {
+                            app.refresh_hover = None;
+                            app.update_spinner();
+                        }
+                        app.draw_popup();
+                    }
+                }
+                WM_TIMER if hwnd == app.host => app.tick(false, false),
+                WM_HISTORY_EVENT if hwnd == app.host => {
+                    app.history.event(hwnd, wp, lp);
+                    if app.page == Some(Page::Usage) || app.hover.is_some() {
+                        app.draw_popup();
+                    }
+                }
+                WM_HOTKEY if hwnd == app.host => app.toggle(Page::Usage),
+                alerts::WM_NOTIFICATION
+                    if hwnd == app.host && lp as u32 == NIN_BALLOONUSERCLICK =>
+                {
+                    if wp == alerts::CLAUDE_REMINDER_ID as usize {
+                        app.invoke(Action::ClaudeUsage);
+                    } else {
+                        app.open(Page::Usage);
+                    }
+                }
+                WM_CLOSE if hwnd == app.host => PostQuitMessage(0),
+                WM_CLOSE if hwnd == app.panel => app.dismiss(),
+                WM_ACTIVATE if hwnd == app.panel && wp & 0xffff == 0 => app.dismiss(),
+                WM_KEYDOWN if hwnd == app.panel && wp == 0x1B => app.dismiss(),
+                WM_KEYDOWN if hwnd == app.panel && wp == 0x74 => app.tick(true, false),
+                WM_MBUTTONUP if on_bar => app.tick(true, false),
+                WM_LBUTTONUP | WM_RBUTTONUP if on_bar => {
+                    app.active = hwnd;
+                    app.toggle(if msg == WM_LBUTTONUP {
+                        Page::Usage
+                    } else {
+                        Page::Settings(Tab::Appearance)
+                    });
+                }
+                WM_LBUTTONUP if hwnd == app.panel => {
+                    if let Some(action) = app.action(lp) {
+                        app.invoke(action);
+                    }
+                }
+                WM_MOUSEMOVE | WM_MOUSELEAVE if on_bar || hwnd == app.panel => {
+                    app.hover_at(hwnd, (msg == WM_MOUSEMOVE).then_some(lp));
+                }
+                _ => return false,
+            }
+            true
+        });
+        if handled {
+            return 0;
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+impl Widget {
+    fn palette(&self) -> Palette {
+        Palette::new(self.options, self.dark)
+    }
+
+    fn refresh_hover_amount(&self) -> f32 {
+        let target = if self.hot == Some(Action::Refresh) {
+            1.
+        } else {
+            0.
+        };
+        if let Some((start, from)) = self.refresh_hover {
+            let t = (start.elapsed().as_secs_f32() / HOVER_SECONDS).min(1.);
+            return target + (from - target) * (1. - t).powi(3);
+        }
+        target
+    }
+
+    unsafe fn animations_enabled(&self) -> bool {
+        match self.options.animations {
+            Animations::On => return true,
+            Animations::Off => return false,
+            Animations::System => {}
+        }
+        let mut animate = 1i32;
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            std::ptr::addr_of_mut!(animate).cast(),
+            0,
+        );
+        animate != 0
+    }
+
+    unsafe fn update_spinner(&mut self) {
+        let visible = self.page == Some(Page::Usage) && self.animations_enabled();
+        if !visible {
+            self.refresh_hover = None;
+        }
+        if visible && self.feed.refreshing() {
+            self.spinner.get_or_insert_with(Instant::now);
+        } else {
+            self.spinner = None;
+        }
+        if self.refresh_hover.is_some() {
+            SetTimer(self.host, SPINNER_TIMER, 16, None);
+        } else if self.spinner.is_some() {
+            SetTimer(self.host, SPINNER_TIMER, 33, None);
+        } else {
+            KillTimer(self.host, SPINNER_TIMER);
+        }
+    }
+
+    unsafe fn tick(&mut self, manual: bool, force: bool) {
+        let pending = self.feed.refreshing();
+        if manual && pending {
+            return;
+        }
+        let opts = self.options;
+        let changed = self.feed.tick(manual, opts);
+        if pending != self.feed.refreshing() {
+            self.update_spinner();
+        }
+        let now = now_unix();
+        let minute = now / 60;
+        let time_changed = minute != self.minute;
+        let mut redraw = force || changed || manual;
+        if time_changed {
+            self.minute = minute;
+            if let Some(r) = opts.claude_reminder {
+                if r.complete(now, || {
+                    alerts::claude_reminder(self.host, opts, r.expiry, now)
+                }) {
+                    self.options.claude_reminder = None;
+                    if self.options.save().is_err() {
+                        self.status = Some("Couldn’t clear reminder");
+                    }
+                }
+            }
+            let dark = ThemeChoice::System.resolve_dark();
+            redraw |= self.dark != dark && opts.theme == options::Theme::Auto;
+            self.dark = dark;
+        }
+        let visible = self.feed.visible(opts.providers);
+        let mut refresh_popup = self.accounts.sync(opts.emails, &visible, manual);
+        refresh_popup |= self.updates.tick(
+            opts.auto_check,
+            opts.auto_install,
+            false,
+            self.page.is_some(),
+        );
+        if let Some(notice) = self.feed.banked.take_notice() {
+            alerts::show(self.host, opts, false, &notice);
+        }
+        if !self.feed.banked.running() {
+            if let Some(staged) = self.updates.take_ready() {
+                self.staged = Some(staged);
+                PostQuitMessage(0);
+                return;
+            }
+        }
+        if redraw || time_changed {
+            self.history.sync(
+                self.host,
+                &self.feed,
+                &visible,
+                !self.palette().light,
+                opts.method,
+                opts.quiet_hours,
+            );
+            if let Some(notice) = self.alerts.observe(&self.feed, opts) {
+                alerts::show(self.host, opts, false, &notice);
+            }
+        }
+        let layout = render::layout(&self.feed, opts);
+        let width = layout.last().map_or(70., |(_, r)| r.right());
+        redraw |= layout != self.layout;
+        self.layout = layout;
+        let docks = self
+            .docking
+            .locate(width, opts.scale, opts.left, opts.monitor, opts.inset);
+        let moved = self.place_bars(docks);
+        if self.bars.is_empty() {
+            self.dismiss();
+            ShowWindow(self.tip, SW_HIDE);
+            return;
+        }
+        if moved || redraw {
+            self.draw_tiles();
+        }
+        if self.page.is_some() && outside_click(self.panel, self.active) {
+            self.dismiss();
+        }
+        if moved || redraw || refresh_popup || time_changed {
+            self.draw_popup();
+        }
+    }
+
+    unsafe fn place_bars(&mut self, docks: Vec<Dock>) -> bool {
+        let old_count = self.bars.len();
+        self.bars.retain(|b| {
+            IsWindow(b.hwnd) != 0
+                && GetAncestor(b.hwnd, GA_PARENT) == b.dock.parent
+                && docks.iter().any(|d| d.parent == b.dock.parent)
+        });
+        let mut moved = old_count != self.bars.len();
+        for dock in docks {
+            let bar = if let Some(bar) = self.bars.iter_mut().find(|b| b.dock.parent == dock.parent)
+            {
+                if bar.dock == dock {
+                    continue;
+                }
+                bar.dock = dock;
+                bar
+            } else {
+                let Some(bar) = Bar::attach(dock) else {
+                    continue;
+                };
+                self.bars.push(bar);
+                self.bars.last_mut().unwrap()
+            };
+            SetWindowPos(
+                bar.hwnd,
+                HWND_TOP,
+                dock.x,
+                dock.y,
+                dock.width,
+                dock.height,
+                SWP_NOACTIVATE,
+            );
+            moved = true;
+        }
+        if !self.bars.iter().any(|b| b.hwnd == self.active) {
+            self.active = self.bars.first().map_or(null_mut(), |b| b.hwnd);
+        }
+        if moved {
+            self.hover = None;
+        }
+        moved
+    }
+
+    unsafe fn draw_tiles(&self) {
+        for bar in &self.bars {
+            let dock = bar.dock;
+            let hover = self.hover.filter(|_| bar.hwnd == self.active);
+            if paint_layer(bar.hwnd, dock.width, dock.height, dock.scale(), |g| {
+                render::tiles(g, self, hover)
+            }) {
+                ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn panel_scale(&self) -> f32 {
+        self.bars
+            .iter()
+            .find(|bar| bar.hwnd == self.active)
+            .map_or(1., |bar| bar.dock.popup_dpi as f32 / 96.)
+    }
+
+    unsafe fn draw_popup(&mut self) {
+        let Some(bar) = self.bars.iter().find(|b| b.hwnd == self.active) else {
+            return;
+        };
+        let scale = self.panel_scale();
+        let mut anchor = RECT::default();
+        if GetWindowRect(self.active, &mut anchor) == 0 {
+            return;
+        }
+        let (window, width, height) = if let Some(page) = self.page {
+            (self.panel, render::WIDTH, render::height(self, page))
+        } else if let Some(p) = self.hover.filter(|_| self.options.tips) {
+            if let Some((_, r)) = self.layout.iter().find(|(provider, _)| *provider == p) {
+                anchor.left += (r.x * bar.dock.scale()).round() as i32;
+                anchor.right = anchor.left + (r.w * bar.dock.scale()).round() as i32;
+            }
+            (self.tip, render::TIP_WIDTH, render::tip_height(self, p))
+        } else {
+            ShowWindow(self.tip, SW_HIDE);
+            return;
+        };
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(
+            MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) == 0
+        {
+            return;
+        }
+        let work = monitor.rcWork;
+        let width = (width * scale).round() as i32;
+        let height = (height * scale).round() as i32;
+        let margin = if self.page.is_some() {
+            (8. * scale).round() as i32
+        } else {
+            2
+        };
+        let x = ((anchor.left + anchor.right - width) / 2)
+            .min(work.right - width - margin)
+            .max(work.left + margin);
+        let above = work.bottom.min(anchor.top) - height - margin;
+        let y = if above >= work.top {
+            above
+        } else {
+            anchor.bottom.max(work.top) + margin
+        };
+        SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+
+        let mut hits = vec![];
+        if paint_layer(window, width, height, scale, |g| {
+            if let Some(page) = self.page {
+                hits = render::flyout(g, self, page);
+            } else if let Some(p) = self.hover.filter(|_| self.options.tips) {
+                render::tip(g, self, p);
+            }
+        }) {
+            self.hits = hits;
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    unsafe fn toggle(&mut self, page: Page) {
+        if self.page == Some(page) {
+            self.dismiss()
+        } else {
+            self.open(page)
+        }
+    }
+
+    unsafe fn open(&mut self, page: Page) {
+        self.page = Some(page);
+        self.hot = None;
+        self.refresh_hover = None;
+        self.update_spinner();
+        ShowWindow(self.tip, SW_HIDE);
+        self.draw_popup();
+        SetForegroundWindow(self.panel);
+    }
+
+    unsafe fn dismiss(&mut self) {
+        self.page = None;
+        self.update_spinner();
+        self.expanded = None;
+        self.hot = None;
+        self.hits.clear();
+        ShowWindow(self.panel, SW_HIDE);
+    }
+
+    unsafe fn action(&self, lp: LPARAM) -> Option<Action> {
+        let scale = self.panel_scale();
+        let x = lp as i16 as f32 / scale;
+        let y = (lp >> 16) as i16 as f32 / scale;
+        self.hits
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(a, _)| *a)
+    }
+
+    unsafe fn hover_at(&mut self, hwnd: HWND, point: Option<LPARAM>) {
+        if point.is_some() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+        }
+        if hwnd == self.panel {
+            let hot = point.and_then(|lp| self.action(lp));
+            if hot != self.hot {
+                if hot == Some(Action::Refresh) || self.hot == Some(Action::Refresh) {
+                    self.refresh_hover = Some((Instant::now(), self.refresh_hover_amount()));
+                    self.update_spinner();
+                }
+                self.hot = hot;
+                self.draw_popup();
+            }
+            return;
+        }
+        let Some(bar) = self.bars.iter().find(|b| b.hwnd == hwnd) else {
+            return;
+        };
+        if self.active != hwnd && point.is_none() {
+            return;
+        }
+        let scale = bar.dock.scale();
+        let hover = point.and_then(|lp| {
+            let x = lp as i16 as f32 / scale;
+            let y = (lp >> 16) as i16 as f32 / scale;
+            self.layout
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|(p, _)| *p)
+        });
+        if self.hover != hover || self.active != hwnd {
+            if self.page.is_none() {
+                self.active = hwnd;
+            }
+            self.hover = hover;
+            self.draw_tiles();
+            if self.page.is_none() {
+                self.draw_popup();
+            }
+        }
+    }
+
+    unsafe fn apply(&mut self, mut options: Options) {
+        if self.options.hotkey != options.hotkey {
+            if !options.hotkey {
+                UnregisterHotKey(self.host, 1);
+            } else if !register_hotkey(self.host) {
+                options.hotkey = false;
+                self.status = Some("Shortcut in use");
+            }
+        }
+        self.alerts = alerts::Alerts::default();
+        if options.save().is_err() {
+            self.status = Some("Couldn’t save settings");
+            // Never enable an irreversible action when the opt-in was not saved.
+            options.auto_use = false;
+        }
+        self.options = options;
+        self.hot = None;
+        self.tick(false, true);
+    }
+
+    unsafe fn invoke(&mut self, action: Action) {
+        self.status = None;
+        match action {
+            Action::Open(page) => self.open(page),
+            Action::Refresh => self.tick(true, true),
+            Action::SaveReminder(reminder) => {
+                let next = Options {
+                    claude_reminder: reminder,
+                    ..self.options
+                };
+                if reminder.is_some_and(|r| r.at() <= now_unix()) {
+                    self.status = Some("Choose a later time");
+                    self.draw_popup();
+                } else if next.save().is_err() {
+                    self.status = Some("Couldn’t save reminder");
+                    self.draw_popup();
+                } else {
+                    self.options = next;
+                    self.open(Page::Settings(Tab::Resets));
+                }
+            }
+            Action::ClaudeUsage => {
+                let result = ShellExecuteW(
+                    self.panel,
+                    w!("open"),
+                    w!("https://claude.ai/settings/usage"),
+                    null(),
+                    null(),
+                    1,
+                );
+                if result as isize <= 32 {
+                    self.status = Some("Couldn’t open Claude");
+                    self.draw_popup();
+                } else {
+                    self.dismiss();
+                }
+            }
+            Action::Expand(p) => {
+                self.expanded = (self.expanded != Some(p)).then_some(p);
+                self.credit_history = None;
+                self.hot = None;
+                self.draw_popup();
+            }
+            Action::CreditHistory(credits) => {
+                self.credit_history = Some(credits);
+                self.draw_popup();
+            }
+            Action::Day(p, _) | Action::History(p) => {
+                self.dismiss();
+                self.history.open(self.host, p);
+            }
+            Action::Set(options) => self.apply(options),
+            Action::Defaults => self.apply(Options::defaults()),
+            Action::Startup => {
+                if !std::env::current_exe()
+                    .is_ok_and(|path| startup::set_enabled(&path, !self.startup).is_ok())
+                {
+                    self.status = Some("Startup change failed");
+                }
+                self.startup = std::env::current_exe().is_ok_and(|path| startup::is_enabled(&path));
+                self.draw_popup();
+            }
+            Action::Check => {
+                self.updates.tick(
+                    self.options.auto_check,
+                    self.options.auto_install,
+                    true,
+                    true,
+                );
+                self.draw_popup();
+            }
+            Action::Preview => {
+                if alerts::show(
+                    self.host,
+                    self.options,
+                    true,
+                    "This is how Codex and Claude usage alerts will appear.",
+                ) {
+                    self.dismiss();
+                    self.hover = None;
+                } else {
+                    self.status = Some("Notification unavailable");
+                    self.draw_popup();
+                }
+            }
+            Action::Exit => PostQuitMessage(0),
+        }
+    }
+}
+
+unsafe fn outside_click(panel: HWND, tiles: HWND) -> bool {
+    if GetAsyncKeyState(VK_LBUTTON.into()) >= 0 && GetAsyncKeyState(VK_RBUTTON.into()) >= 0 {
+        return false;
+    }
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor) == 0 {
+        return false;
+    }
+    [panel, tiles].into_iter().all(|hwnd| {
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r) != 0
+            && (cursor.x < r.left
+                || cursor.x >= r.right
+                || cursor.y < r.top
+                || cursor.y >= r.bottom)
+    })
+}

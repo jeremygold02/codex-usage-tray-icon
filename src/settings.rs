@@ -27,6 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 use crate::paths;
+use crate::resets::redemption::{AttemptStatus, AutoRedeemAttempt};
+use crate::resets::ResetSettings;
 use crate::timefmt::parse_rfc3339;
 
 /// The settings schema this build reads and writes.
@@ -59,7 +61,7 @@ impl IconMetric {
         }
     }
 
-    fn from_name(name: &str) -> Self {
+    pub(crate) fn from_name(name: &str) -> Self {
         if name.eq_ignore_ascii_case(Self::Auto.name()) {
             Self::Auto
         } else if name.eq_ignore_ascii_case(Self::FiveHour.name()) {
@@ -296,6 +298,42 @@ impl From<io::Error> for SaveError {
 }
 
 impl Settings {
+    /// Writes the record of a redemption attempt to the settings file. The
+    /// record is what stops a restart from spending a second reset, so the
+    /// request is only sent once this has succeeded.
+    pub fn store_redemption_attempt(&mut self, attempt: &AutoRedeemAttempt) -> Result<(), String> {
+        self.auto_redeem_credit_id = attempt.credit_id.clone();
+        self.auto_redeem_idempotency_key = attempt.idempotency_key.clone();
+        self.auto_redeem_attempt_status = attempt.status.map(|status| status.as_str().to_string());
+        self.auto_redeem_last_attempt_ms = attempt
+            .last_attempt_utc
+            .map(|seconds| seconds.saturating_mul(1_000));
+        self.save().map_err(|error| error.to_string())
+    }
+
+    pub fn reset_settings(&self) -> ResetSettings {
+        ResetSettings {
+            threshold_notifications: self.threshold_notifications,
+            critical_threshold: self.critical_threshold,
+            low_threshold: self.low_threshold,
+            reset_expiry_reminders: self.reset_expiry_reminders,
+            reset_expiry_lead_hours: self.reset_expiry_lead_hours,
+            auto_redeem_reset_credits: self.auto_redeem_reset_credits,
+            auto_redeem_lead_minutes: self.auto_redeem_lead_minutes,
+            auto_redeem_attempt: AutoRedeemAttempt {
+                credit_id: self.auto_redeem_credit_id.clone(),
+                idempotency_key: self.auto_redeem_idempotency_key.clone(),
+                status: self
+                    .auto_redeem_attempt_status
+                    .as_deref()
+                    .and_then(AttemptStatus::parse),
+                last_attempt_utc: self
+                    .auto_redeem_last_attempt_ms
+                    .map(|milliseconds| milliseconds.div_euclid(1_000)),
+            },
+        }
+    }
+
     /// Loads this build's settings file, falling back to its backup and then
     /// to defaults.
     pub fn load() -> Self {

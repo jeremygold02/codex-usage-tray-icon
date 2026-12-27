@@ -20,6 +20,7 @@ use crate::forecast::Projection;
 use crate::gfx::{Align, Dash, Font, Graphics, Rect};
 use crate::history_view::axis_ticks;
 use crate::localtime::{decimal_separator, format_date, LocalTime, TimeZone};
+use crate::model::Credits;
 use crate::timefmt::now_unix;
 use crate::win::from_wide;
 
@@ -1183,6 +1184,22 @@ impl View {
             let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
             g.fill_round_rect(palette.card, group, px(10.0));
             controls::segments(g, style, group, &labels, chosen, &visuals);
+            if let Some(used) = self.data.credits_used {
+                let left = group.right() + px(12.);
+                let label = format!(
+                    "{} credits used · Last 7 days",
+                    Credits::Balance(used).label(false)
+                );
+                let rect = Rect::new(left, top, (summary.right() - left).max(1.), group.h);
+                g.text(
+                    &label,
+                    &fonts.caption,
+                    palette.text,
+                    rect,
+                    Align::Far,
+                    Align::Center,
+                );
+            }
             scene.summary(window, summary);
         }
 

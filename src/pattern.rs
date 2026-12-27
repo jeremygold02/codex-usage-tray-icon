@@ -95,15 +95,21 @@ impl PatternForecast {
     ) -> Option<Self> {
         let candidate = evaluate(samples, current_rate, allow_inactive_hours, zone)
             .filter(|candidate| candidate.is_validated);
-        if candidate
-            .as_ref()
-            .is_some_and(|candidate| candidate.uses_daily_pattern || candidate.uses_inactive_hours)
-        {
+        // A validated session or daily pace takes priority once we have
+        // enough readings for a recent weekly trend in this cycle. Just
+        // after a reset those candidates can still reflect the starting pace.
+        if candidate.as_ref().is_some_and(|model| {
+            model.uses_daily_pattern
+                || model.uses_inactive_hours
+                || samples.last().is_some_and(|latest| {
+                    recent_rate(true, &WindowReading::from_sample(latest), samples).is_some()
+                })
+        }) {
             return candidate;
         }
 
-        // Keep observed quiet hours as a rough guide even when backtesting
-        // favors a constant pace or there are too few validation checks.
+        // Observed quiet hours can still guide the forecast across a reset
+        // or before enough validation checks accumulate.
         if allow_inactive_hours && samples.len() >= 3 {
             let routine = routine_profile(&build_hours(samples), samples, current_rate, zone)
                 .filter(|rates| rates.iter().any(|&rate| rate > 0.0));
@@ -793,6 +799,40 @@ mod tests {
         now: i64,
     ) -> Option<Projection> {
         store.projection(true, usage, true, settings, now)
+    }
+
+    #[test]
+    fn a_validated_working_pace_takes_priority_over_a_rough_quiet_routine() {
+        let zone = TimeZone::utc();
+        let latest = utc_ms(2026, 10, 8, 16, 0);
+        // Short, repeated bursts leave enough flat hours to suggest quiet
+        // periods, but those hours do not predict future use reliably.
+        for (period, busy_hours, session) in [(6, 2, false), (18, 4, true)] {
+            let samples = hourly(latest, 2, |time| {
+                if (time / MS_PER_HOUR) % period < busy_hours {
+                    0.7
+                } else {
+                    0.0
+                }
+            });
+            let rate = plain_rate(&samples);
+            assert!(routine_profile(&build_hours(&samples), &samples, rate, &zone).is_some());
+            let chosen = PatternForecast::try_create(&samples, rate, true, &zone).unwrap();
+            assert!(
+                chosen.is_validated && !chosen.uses_daily_pattern && !chosen.uses_inactive_hours
+            );
+            assert_eq!(chosen.uses_session_pace, session);
+            let expected = if session {
+                session_rate(
+                    &WindowReading::from_sample(samples.last().unwrap()),
+                    &samples,
+                )
+                .unwrap()
+            } else {
+                daily_rate(&samples, rate)
+            };
+            assert_eq!(chosen.rates, HourlyRates::Utc([expected; 24]));
+        }
     }
 
     #[test]

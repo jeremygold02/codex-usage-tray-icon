@@ -9,9 +9,9 @@ use std::cmp::Ordering;
 /// What a development build reports, and what unreadable version text means.
 pub const BASE_VERSION: &str = "0.1.0";
 
-/// The release asset installed by the updater. Historical C# release assets
-/// use different names and are not compatible with this executable.
+/// Existing Rust installs keep their release asset name during the upgrade.
 pub const RELEASE_ASSET_NAME: &str = "usage-tray-rs.exe";
+pub const TASKBAR_ASSET_NAME: &str = "usage-taskbar.exe";
 
 pub const GITHUB_OWNER: &str = "jeremygold02";
 pub const GITHUB_REPO: &str = "codex-usage-tray-icon";
@@ -152,5 +152,6 @@ mod tests {
             "https://api.github.com/repos/jeremygold02/codex-usage-tray-icon"
         );
         assert_eq!(RELEASE_ASSET_NAME, "usage-tray-rs.exe");
+        assert_eq!(TASKBAR_ASSET_NAME, "usage-taskbar.exe");
     }
 }

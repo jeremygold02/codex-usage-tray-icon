@@ -86,6 +86,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "taskbar-widgets"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80db577eee382db48737d9f1b6d65dbb86b4aba4776adcd4d731bbd8d96a68d5"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -96,6 +105,7 @@ name = "usage-tray-rs"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "taskbar-widgets",
  "windows-sys",
 ]
 

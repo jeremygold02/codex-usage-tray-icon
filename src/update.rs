@@ -1,9 +1,9 @@
 //! Self-update from GitHub releases, done by the app itself.
 //!
 //! [`check`] reads the latest release, [`stage`] downloads and verifies its
-//! `usage-tray-rs.exe` asset beside the installed executable, and
+//! matching asset beside the installed executable, and
 //! [`apply_and_restart`] swaps the two files and hands over to the new
-//! version. [`Session`] holds what the tray needs to drive these from its
+//! version. [`Session`] holds what the app needs to drive these from its
 //! timer, worker thread and Settings window. Network, processes and waiting
 //! go through [`Host`], so tests replace all of them.
 //!
@@ -25,12 +25,12 @@
 //!
 //! # Hand-over
 //!
-//! 1. The old process closes its tray and releases the single-instance lock,
+//! 1. The old process closes its UI and releases the single-instance lock,
 //!    then calls [`apply_and_restart`]. That verifies `.tmp` again, renames
 //!    `<exe>` to `.old` and `.tmp` to `<exe>` (a running executable can be
 //!    renamed but not deleted), and starts `<exe> --update-confirm <id>`.
 //! 2. In the new process [`startup`] returns [`Startup::Updated`]. Once its
-//!    tray is up it calls [`Confirmation::confirm`], which creates `.ok` and
+//!    UI is up it calls [`Confirmation::confirm`], which creates `.ok` and
 //!    then deletes `.old` and `.ok`, retrying every 250 ms for up to 10 s
 //!    until the old process has exited.
 //! 3. The old process looks for `.ok` every 50 ms for up to 15 s and exits
@@ -52,9 +52,9 @@
 //!
 //! The C# app exits and leaves the swap to a PowerShell script, which
 //! treats a new process that survives 5 s as started. Here the old process
-//! does the swap and waits for an explicit confirmation, so no script, no
-//! temporary folder and no search for other processes by path is involved.
-//! Only `usage-tray-rs.exe` is accepted as an asset, by its exact name. The
+//! does the swap and waits for an explicit confirmation. Both release assets
+//! run the same app. Keeping `usage-tray-rs.exe` lets existing Rust installs
+//! update in place, including copies that users have renamed. The
 //! HTTP client reports neither timeouts nor response headers, so a timeout
 //! reads as an unreachable server and a wrong length is caught after the
 //! download rather than before it.
@@ -75,7 +75,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use crate::http::{self, Request};
-use crate::version::{self, RELEASE_ASSET_NAME};
+use crate::version::{self, RELEASE_ASSET_NAME, TASKBAR_ASSET_NAME};
 
 /// Tells a new process that it was started to take over after an update.
 /// The update's id follows it.
@@ -426,6 +426,27 @@ impl Installation {
         })
     }
 
+    /// Keep the original Rust release asset for existing and renamed installs.
+    /// The update always replaces the running executable under its current name.
+    fn release_asset_name(&self) -> &'static str {
+        if self
+            .executable
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(TASKBAR_ASSET_NAME))
+        {
+            TASKBAR_ASSET_NAME
+        } else {
+            RELEASE_ASSET_NAME
+        }
+    }
+
+    fn download_url(&self, value: &str) -> Option<String> {
+        let url = release_asset_url(value)?;
+        let name = url.split('?').next()?.rsplit('/').next()?;
+        name.eq_ignore_ascii_case(self.release_asset_name())
+            .then_some(url)
+    }
+
     /// True when this copy can replace itself: a regular, writable `.exe`
     /// file reached by its full path.
     pub fn can_install_updates(&self) -> bool {
@@ -486,7 +507,8 @@ fn describe_release(release: &Map<String, Value>, installation: &Installation) -
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(version::repository_url);
 
-    let asset = release_asset(release);
+    let expected = installation.release_asset_name();
+    let asset = release_asset(release, expected);
     let asset_name = asset.map(|asset| text(asset, "name")).unwrap_or_default();
     let asset_url = asset
         .map(|asset| text(asset, "browser_download_url"))
@@ -498,7 +520,7 @@ fn describe_release(release: &Map<String, Value>, installation: &Installation) -
 
     let update_available = version::compare(&latest_version, &current_version) == Ordering::Greater;
     let has_asset = !asset_url.trim().is_empty();
-    let has_valid_address = has_asset && release_asset_url(&asset_url).is_some();
+    let has_valid_address = has_asset && installation.download_url(&asset_url).is_some();
     let has_integrity_metadata = is_valid_asset_size(asset_size) && !asset_sha256.is_empty();
     let install_supported = installation.can_install_updates();
 
@@ -506,7 +528,7 @@ fn describe_release(release: &Map<String, Value>, installation: &Installation) -
         format!("You are on the latest published version ({latest_version}).")
     } else if !has_asset {
         format!(
-            "Version {latest_version} does not include {RELEASE_ASSET_NAME}. No compatible update is available yet."
+            "Version {latest_version} does not include {expected}. No compatible update is available yet."
         )
     } else if !has_valid_address {
         format!(
@@ -543,17 +565,16 @@ fn describe_release(release: &Map<String, Value>, installation: &Installation) -
 }
 
 /// The asset this build installs, wherever it is in the release's list.
-fn release_asset(release: &Map<String, Value>) -> Option<&Map<String, Value>> {
+fn release_asset<'a>(
+    release: &'a Map<String, Value>,
+    expected: &str,
+) -> Option<&'a Map<String, Value>> {
     release
         .get("assets")?
         .as_array()?
         .iter()
         .filter_map(Value::as_object)
-        .find(|asset| is_expected_release_asset(&text(asset, "name")))
-}
-
-fn is_expected_release_asset(name: &str) -> bool {
-    name.eq_ignore_ascii_case(RELEASE_ASSET_NAME)
+        .find(|asset| text(asset, "name").eq_ignore_ascii_case(expected))
 }
 
 /// A member as text; anything that is not text or a number reads as empty.
@@ -774,13 +795,18 @@ pub fn stage(
     if update.asset_url.trim().is_empty() {
         return Err(UpdateError::NoAsset);
     }
-    if !is_expected_release_asset(&update.asset_name) {
+    if !update
+        .asset_name
+        .eq_ignore_ascii_case(installation.release_asset_name())
+    {
         return Err(UpdateError::UnexpectedAssetName);
     }
     if !is_valid_asset_size(update.asset_size) || !is_sha256_hex(&update.asset_sha256) {
         return Err(UpdateError::MissingIntegrityMetadata);
     }
-    let url = release_asset_url(&update.asset_url).ok_or(UpdateError::InvalidDownloadAddress)?;
+    let url = installation
+        .download_url(&update.asset_url)
+        .ok_or(UpdateError::InvalidDownloadAddress)?;
     if !installation.can_install_updates() {
         return Err(UpdateError::InstallUnsupported);
     }
@@ -981,7 +1007,7 @@ pub enum ApplyOutcome {
 /// Installs a staged update and hands over to the new version, or puts the
 /// previous version back and restarts it.
 ///
-/// Call this last, after the tray is gone and the single-instance lock is
+/// Call this last, after the UI is gone and the single-instance lock is
 /// released, because the process started here has to take both over. It
 /// returns within a few seconds when the update works and may take around
 /// half a minute when it has to be rolled back.
@@ -1198,7 +1224,7 @@ pub struct Confirmation {
 impl Confirmation {
     /// Tells the waiting previous version that this process is running, and
     /// deletes the previous executable in the background once that process
-    /// has exited. Call it when the tray has started.
+    /// has exited. Call it when the app has started.
     pub fn confirm(self) {
         if self.signal() {
             thread::spawn(move || self.remove_previous(&SystemHost));
@@ -1263,7 +1289,7 @@ pub enum CheckRequest {
     Busy,
 }
 
-/// What a finished check asks of the tray.
+/// What a finished check asks of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
     /// Nothing newer is published.
@@ -1283,7 +1309,7 @@ pub enum CheckOutcome {
     },
 }
 
-/// What a finished download asks of the tray.
+/// What a finished download asks of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageOutcome {
     /// The update is ready; ask [`Session::take_ready`] for it.
@@ -1300,7 +1326,7 @@ enum Activity {
     Installing(Trigger),
 }
 
-/// Update state for one run of the tray: when to check, what is in
+/// Update state for one run of the app: when to check, what is in
 /// progress, and the status line Settings shows. It never starts work or
 /// reads the clock itself.
 #[derive(Debug)]
@@ -1430,9 +1456,21 @@ impl Session {
         (trigger, outcome)
     }
 
+    /// Leave a background update for a manual request. Call after checking,
+    /// or after staging if the user disabled automatic installs in the meantime.
+    pub fn defer_automatic_install(&mut self) -> bool {
+        if self.activity != Activity::Installing(Trigger::Automatic) {
+            return false;
+        }
+        self.ready = None;
+        self.activity = Activity::Idle;
+        self.status = "Update available.".to_string();
+        true
+    }
+
     /// Hands out the downloaded update once Settings allows a restart. Ask
     /// when the download finishes and whenever the window's state changes;
-    /// with the result, close the tray and call [`apply_and_restart`].
+    /// with the result, close the UI and call [`apply_and_restart`].
     pub fn take_ready(&mut self, settings: SettingsWindow) -> Option<StagedUpdate> {
         self.ready.as_ref()?;
         let trigger = self.trigger();
@@ -1703,9 +1741,13 @@ mod tests {
     }
 
     fn rust_asset(content: &[u8]) -> Value {
+        named_asset(RELEASE_ASSET_NAME, content)
+    }
+
+    fn named_asset(name: &str, content: &[u8]) -> Value {
         json!({
-            "name": RELEASE_ASSET_NAME,
-            "browser_download_url": asset_url(RELEASE_ASSET_NAME),
+            "name": name,
+            "browser_download_url": asset_url(name),
             "size": content.len(),
             "digest": format!("sha256:{}", sha256_of(content)),
         })
@@ -1774,18 +1816,23 @@ mod tests {
 
     #[test]
     fn only_the_rust_executable_is_an_expected_asset() {
-        assert!(is_expected_release_asset("usage-tray-rs.exe"));
-        assert!(is_expected_release_asset("USAGE-TRAY-RS.EXE"));
+        let matches = |name: &str| {
+            let release = json!({ "assets": [{ "name": name }] });
+            release_asset(release.as_object().unwrap(), RELEASE_ASSET_NAME).is_some()
+        };
+        assert!(matches("usage-tray-rs.exe"));
+        assert!(matches("USAGE-TRAY-RS.EXE"));
         for name in [
             "CodexUsageTray.exe",
             "CodexUsageTray-Wpf.zip",
+            TASKBAR_ASSET_NAME,
             "other/usage-tray-rs.exe",
             "usage-tray-rs.exe.zip",
             "usage-tray-rs.zip",
             "usagetrayrs.exe",
             "",
         ] {
-            assert!(!is_expected_release_asset(name), "{name}");
+            assert!(!matches(name), "{name}");
         }
     }
 
@@ -1796,7 +1843,7 @@ mod tests {
         let rust = json!({ "name": "usage-tray-rs.exe", "size": 7 });
         let pick = |assets: Value| {
             let release = json!({ "assets": assets });
-            release_asset(release.as_object().unwrap()).cloned()
+            release_asset(release.as_object().unwrap(), RELEASE_ASSET_NAME).cloned()
         };
         let expected = rust.as_object().cloned();
 
@@ -1807,7 +1854,9 @@ mod tests {
 
     #[test]
     fn releases_with_only_the_other_builds_have_nothing_to_install() {
-        let pick = |release: Value| release_asset(release.as_object().unwrap()).cloned();
+        let pick = |release: Value| {
+            release_asset(release.as_object().unwrap(), RELEASE_ASSET_NAME).cloned()
+        };
         assert_eq!(
             pick(json!({ "assets": [
                 { "name": "CodexUsageTray.exe" },
@@ -2003,6 +2052,105 @@ mod tests {
         );
         assert_eq!(info.repository_url, version::repository_url());
         assert_eq!(info.message, "Update available: 2.0.0.");
+    }
+
+    #[test]
+    fn taskbar_updates_and_rollbacks_leave_a_second_installation_alone() {
+        for (launch, outcome, expected) in [
+            (Launch::Confirms, ApplyOutcome::Installed, new_executable()),
+            (
+                Launch::Exits,
+                ApplyOutcome::RolledBack(InstallFailure::ExitedEarly),
+                old_executable(),
+            ),
+        ] {
+            let (directory, tray) = installed("taskbar-handover");
+            let taskbar = Installation {
+                executable: directory.file(TASKBAR_ASSET_NAME),
+                version: tray.version.clone(),
+            };
+            fs::write(&taskbar.executable, old_executable()).unwrap();
+            let content = new_executable();
+            let assets = json!([
+                rust_asset(&content),
+                named_asset(TASKBAR_ASSET_NAME, &content)
+            ]);
+            let host = FakeHost {
+                release: release("v2.0.0", assets),
+                ..FakeHost::new(Some(content))
+            }
+            .launching(&[launch, Launch::Runs]);
+
+            let tray_update = check(&tray, &host).unwrap();
+            let widget_update = check(&taskbar, &host).unwrap();
+            assert!(tray_update.can_install && widget_update.can_install);
+            assert_eq!(tray_update.asset_name, RELEASE_ASSET_NAME);
+            assert_eq!(widget_update.asset_name, TASKBAR_ASSET_NAME);
+            assert_eq!(
+                stage(&tray_update, &taskbar, &host).unwrap_err(),
+                UpdateError::UnexpectedAssetName
+            );
+            assert_eq!(
+                stage(&widget_update, &tray, &host).unwrap_err(),
+                UpdateError::UnexpectedAssetName
+            );
+            let staged = stage(&widget_update, &taskbar, &host).unwrap();
+            assert_eq!(*host.downloads.borrow(), [asset_url(TASKBAR_ASSET_NAME)]);
+            assert_eq!(apply_and_restart(staged, &host), outcome);
+            assert!(host
+                .started()
+                .iter()
+                .all(|(path, _)| path == &taskbar.executable));
+            assert_eq!(fs::read(&taskbar.executable).unwrap(), expected);
+            assert_eq!(fs::read(&tray.executable).unwrap(), old_executable());
+        }
+    }
+
+    #[test]
+    fn a_renamed_install_uses_the_original_asset_and_restarts_under_its_own_name() {
+        let (directory, mut app) = installed("renamed-install");
+        app.executable = directory.file("My Usage.exe");
+        fs::write(&app.executable, old_executable()).unwrap();
+        let content = new_executable();
+        let assets = json!([
+            named_asset(TASKBAR_ASSET_NAME, &content),
+            rust_asset(&content)
+        ]);
+        let host = FakeHost {
+            release: release("v2.0.0", assets),
+            ..FakeHost::new(Some(content))
+        }
+        .launching(&[Launch::Confirms]);
+
+        let info = check(&app, &host).unwrap();
+        assert!(info.can_install);
+        assert_eq!(info.asset_name, RELEASE_ASSET_NAME);
+        let staged = stage(&info, &app, &host).unwrap();
+        assert_eq!(apply_and_restart(staged, &host), ApplyOutcome::Installed);
+        assert_eq!(fs::read(&app.executable).unwrap(), new_executable());
+        assert_eq!(
+            host.started(),
+            [(app.executable, arguments(&["--update-confirm", FIRST_ID]))]
+        );
+    }
+
+    #[test]
+    fn taskbar_rejects_tray_only_and_mislabeled_releases() {
+        let (directory, mut taskbar) = installed("taskbar-incompatible");
+        taskbar.executable = directory.file("USAGE-TASKBAR.EXE");
+        fs::write(&taskbar.executable, old_executable()).unwrap();
+        let mut asset = rust_asset(&new_executable());
+        for (name, error) in [
+            (RELEASE_ASSET_NAME, UpdateError::NoAsset),
+            (TASKBAR_ASSET_NAME, UpdateError::InvalidDownloadAddress),
+        ] {
+            asset["name"] = json!(name);
+            let host = FakeHost::with_release(release("v2.0.0", json!([asset])));
+            let info = check(&taskbar, &host).unwrap();
+            assert!(info.update_available && !info.can_install);
+            assert_eq!(stage(&info, &taskbar, &host).unwrap_err(), error);
+            assert!(host.downloads.borrow().is_empty());
+        }
     }
 
     #[test]
@@ -2996,6 +3144,30 @@ mod tests {
             session.request_check(Trigger::Manual, 1),
             CheckRequest::Busy
         );
+    }
+
+    #[test]
+    fn disabling_automatic_install_drops_a_pending_update_but_keeps_manual_requests() {
+        let (_directory, installation, _host, staged) = staged_update("session-defer");
+        let files = update_files(&installation);
+        let mut session = Session::new(&Startup::Normal);
+        session.request_check(Trigger::Automatic, 0);
+        session.check_finished(Ok(installable_update(&new_executable())));
+        session.stage_finished(Ok(staged));
+        assert!(session.defer_automatic_install());
+        assert!(!files.staged.exists());
+        assert!(session.take_ready(SettingsWindow::Closed).is_none());
+        assert_eq!(
+            session.request_check(Trigger::Automatic, 1),
+            CheckRequest::NotDue
+        );
+        assert_eq!(
+            session.request_check(Trigger::Manual, 1),
+            CheckRequest::Start
+        );
+        session.check_finished(Ok(installable_update(&new_executable())));
+        assert!(!session.defer_automatic_install());
+        assert_eq!(session.busy_label(), Some("Installing..."));
     }
 
     #[test]

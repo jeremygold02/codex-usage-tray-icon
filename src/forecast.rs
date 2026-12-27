@@ -1350,6 +1350,7 @@ mod tests {
         // Files saved by the C# app carry millisecond timestamps.
         let saved = |timestamp_ms: i64, used_percent: f64| HistorySample {
             timestamp_ms,
+            credit_balance: None,
             weekly: None,
             five_hour: Some(HistoryWindow {
                 used_percent,

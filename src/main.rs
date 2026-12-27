@@ -31,6 +31,7 @@ mod settings;
 mod settings_view;
 mod settings_window;
 mod startup;
+mod taskbar;
 mod timefmt;
 mod tray;
 mod update;
@@ -50,6 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, M
 
 /// Asks a running tray process to exit instead of starting one.
 const EXIT_ARGUMENT: &str = "--exit";
+const LEGACY_TRAY_ARGUMENT: &str = "--tray";
 
 fn main() {
     // SAFETY: the call takes a constant and has no other preconditions.
@@ -94,20 +96,30 @@ fn main() {
         }
         return;
     }
-    if arguments
+    let exit = arguments
         .iter()
-        .any(|argument| argument.eq_ignore_ascii_case(EXIT_ARGUMENT))
-    {
-        tray::request_exit();
+        .any(|argument| argument.eq_ignore_ascii_case(EXIT_ARGUMENT));
+    // Both release filenames, existing shortcuts, and --update-confirm must
+    // start the replacement directly, without requiring another download.
+    let legacy = arguments
+        .iter()
+        .any(|arg| arg.eq_ignore_ascii_case(LEGACY_TRAY_ARGUMENT));
+    if exit {
+        if legacy {
+            tray::request_exit();
+        } else {
+            taskbar::request_exit();
+        }
         return;
     }
 
     let startup = std::env::current_exe().map_or(update::Startup::Normal, |executable| {
         update::startup(&arguments, &executable)
     });
-    // The lock is distinct from the C# app's so both can run side by side.
+    // Both interfaces use the same polling, login and update resources.
+    let name = w!("UsageTrayRs.SingleInstance");
     // SAFETY: the mutex name is a static string.
-    let mutex = unsafe { CreateMutexW(null(), 1, w!("UsageTrayRs.SingleInstance")) };
+    let mutex = unsafe { CreateMutexW(null(), 1, name) };
     // SAFETY: reads the error the call above left on this thread.
     if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // Someone started the new version by hand during an update's
@@ -118,7 +130,15 @@ fn main() {
         return;
     }
 
-    if let Some(staged) = tray::run(startup) {
+    if let (Some(data), Some(legacy)) = (paths::data_directory(), paths::legacy_data_directory()) {
+        let _ = paths::prepare_data_directory(&data, &legacy);
+    }
+    let staged = if legacy {
+        tray::run(startup)
+    } else {
+        taskbar::run(startup)
+    };
+    if let Some(staged) = staged {
         // The version started next has to be able to take the lock.
         // SAFETY: the handle came from CreateMutexW and is closed once.
         unsafe {

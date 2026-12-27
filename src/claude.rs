@@ -41,7 +41,7 @@ const BETA_HEADER: &str = "oauth-2025-04-20";
 const MAX_BYTES: usize = 65_536;
 const TIMEOUT_MILLISECONDS: i32 = 10_000;
 
-const POLL_SECONDS: i64 = 300;
+pub(crate) const POLL_SECONDS: i64 = 300;
 const RETRY_SECONDS: i64 = 60;
 const MIN_RATE_LIMIT_SECONDS: i64 = 300;
 /// A login this close to its expiry is renewed before it is used.
@@ -81,6 +81,8 @@ pub struct ClaudeReading {
 /// call [`ClaudeClient::read`] regularly and show what it returns.
 pub struct ClaudeClient {
     credentials: CredentialFile,
+    /// Used only to reject status lines from before a possible login change.
+    credentials_path: PathBuf,
     cache_path: PathBuf,
     fallback_path: PathBuf,
     send: Sender,
@@ -148,7 +150,8 @@ impl ClaudeClient {
         clock: Clock,
     ) -> Self {
         Self {
-            credentials: CredentialFile::new(credentials_path),
+            credentials: CredentialFile::new(credentials_path.clone()),
+            credentials_path,
             cache_path,
             fallback_path,
             send,
@@ -158,6 +161,35 @@ impl ClaudeClient {
             failure: None,
             pending: None,
         }
+    }
+
+    /// A recent Claude Code status line, independent of the account poller.
+    /// A missing or expired window stays absent so the caller can request a
+    /// normal account reading. This never renews a login or changes a timer.
+    pub fn read_local(&self) -> Option<ClaudeReading> {
+        let now = (self.clock)();
+        let local = self.status_line(now)?;
+        if now.saturating_sub(local.usage.updated_at) >= POLL_SECONDS
+            || cache::read_snapshot(&self.cache_path, now)
+                .is_some_and(|saved| saved.captured_ticks >= local.captured_ticks)
+        {
+            return None;
+        }
+        access_token(&self.credentials.load_oauth().ok()??)?;
+        Some(ClaudeReading {
+            usage: local.usage,
+            stale: false,
+            status: None,
+        })
+    }
+
+    fn status_line(&self, now: i64) -> Option<cache::Snapshot> {
+        // No account identifier is saved in the quota file. When the login
+        // file changed more recently, wait for a new capture or account poll.
+        let captured = self.fallback_path.metadata().ok()?.modified().ok()?;
+        let snapshot = cache::read_snapshot(&self.fallback_path, now)?;
+        let login = self.credentials_path.metadata().ok()?.modified().ok()?;
+        (captured >= login).then_some(snapshot)
     }
 
     /// Returns the reading to show, requesting a new one from the account
@@ -415,7 +447,7 @@ impl ClaudeClient {
     /// with the outcome of the most recent request.
     fn cached(&self, now: i64) -> Option<ClaudeReading> {
         let saved = cache::read_snapshot(&self.cache_path, now);
-        let fallback = cache::read_snapshot(&self.fallback_path, now);
+        let fallback = self.status_line(now);
         let newest = match (saved, fallback) {
             (Some(saved), Some(fallback)) if fallback.captured_ticks > saved.captured_ticks => {
                 fallback
@@ -677,6 +709,18 @@ mod tests {
 
         fn write_credentials(&self, access_token: &str, refresh_token: &str, expiry: i64) {
             write_credentials(&self.credentials_path, access_token, refresh_token, expiry);
+        }
+
+        fn capture_local(&self) {
+            let limits = json!({"rate_limits": {
+                "five_hour": {"used_percentage": 21, "resets_at": self.now() + MINUTE},
+                "seven_day": {"used_percentage": 42, "resets_at": self.now() + DAY}
+            }});
+            assert!(cache::capture_status_line(
+                &limits.to_string(),
+                &self.fallback_path,
+                self.now()
+            ));
         }
 
         fn saved_credentials(&self) -> Value {
@@ -1337,6 +1381,70 @@ mod tests {
     }
 
     #[test]
+    fn local_readings_expire_per_window_and_do_not_extend_their_own_lifetime() {
+        let test = Fixture::new();
+        let captured = test.now();
+        test.write_credentials("original", "refresh", captured + HOUR);
+        test.capture_local();
+        let first = test.client.read_local().unwrap();
+        assert!(!first.stale && first.usage.five_hour.is_some() && first.usage.weekly.is_some());
+
+        test.advance(MINUTE);
+        let partial = test.client.read_local().unwrap();
+        assert_eq!(partial.usage.updated_at, captured);
+        assert!(
+            !partial.stale && partial.usage.five_hour.is_none() && partial.usage.weekly.is_some()
+        );
+        test.advance(POLL_SECONDS - MINUTE);
+        assert!(test.client.read_local().is_none());
+        assert_eq!(test.request_count(), 0);
+    }
+
+    #[test]
+    fn local_readings_require_the_current_login() {
+        let test = Fixture::new();
+        test.write_credentials("original", "refresh", test.now() + HOUR);
+        test.capture_local();
+        // Reproduce a capture made before the current login without sleeping.
+        File::options()
+            .write(true)
+            .open(&test.fallback_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(test.client.read_local().is_none());
+        assert!(test.client.cached(test.now()).is_none());
+
+        test.capture_local();
+        assert!(test.client.read_local().is_some());
+        fs::remove_file(&test.credentials_path).unwrap();
+        assert!(test.client.read_local().is_none());
+        assert_eq!(test.request_count(), 0);
+    }
+
+    #[test]
+    fn new_status_lines_work_during_cooldown_without_retrying_or_renewing() {
+        let mut test = Fixture::new();
+        test.write_credentials("original", "refresh", test.now() + 10 * MINUTE);
+        test.respond_status(429, 900);
+        assert!(test.read(false).is_none());
+        test.advance(899);
+        test.capture_local();
+        let local = test.client.read_local().unwrap();
+        assert!(!local.stale);
+        assert_eq!(local.usage.updated_at, test.now());
+
+        test.read(false);
+        let saved = test
+            .client
+            .read(true, || panic!("requested during cooldown"))
+            .unwrap();
+        assert_eq!(saved.usage, local.usage);
+        assert_eq!(test.request_count(), 1);
+        assert_eq!(test.client.read_local(), Some(local));
+    }
+
+    #[test]
     fn the_newer_of_the_two_caches_is_shown() {
         let mut test = Fixture::new();
         test.write_credentials("original", "refresh", test.now() + HOUR);
@@ -1356,6 +1464,7 @@ mod tests {
         ));
         let account = test.read(false).unwrap();
         assert!(account.usage.five_hour.is_some() && account.usage.weekly.is_none());
+        assert!(test.client.read_local().is_none());
 
         // A newer one is shown until the account is read again.
         test.advance(MINUTE);
@@ -1369,11 +1478,27 @@ mod tests {
         assert_eq!(fallback.usage.updated_at, test.now());
         assert_eq!(fallback.usage.weekly.as_ref().unwrap().used_percent, 55.0);
         assert!(fallback.usage.five_hour.is_none());
+        assert_eq!(test.client.read_local(), Some(fallback.clone()));
         assert_eq!(test.request_count(), 1);
 
         // With no account reading at all, the status-line reading is used.
         fs::remove_file(&test.cache_path).unwrap();
         assert_eq!(test.read(false), Some(fallback));
+
+        // A complete account response wins over a partial capture in the same second.
+        let body = json!({
+            "five_hour": { "utilization": 25, "resets_at": iso(test.now() + HOUR) },
+            "seven_day": { "utilization": 55, "resets_at": iso(week_reset) }
+        })
+        .to_string();
+        test.respond(move |_| Some(ok(&body)));
+        let complete = test.read(true).unwrap();
+        assert!(
+            !complete.stale
+                && complete.usage.five_hour.is_some()
+                && complete.usage.weekly.is_some()
+        );
+        assert!(test.client.read_local().is_none());
     }
 
     #[test]

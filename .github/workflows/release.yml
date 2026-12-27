@@ -121,13 +121,19 @@ jobs:
           USAGE_TRAY_VERSION: ${{ steps.version.outputs.version }}
         run: cargo build --locked --release
 
-      - name: Verify release executable
+      - name: Prepare and verify both taskbar download names
         if: steps.release_guard.outputs.skip != 'true'
         shell: pwsh
         run: |
           $asset = "target/release/usage-tray-rs.exe"
           if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
             throw "The Rust release executable is missing or empty: $asset"
+          }
+          # Older Rust installations look for usage-tray-rs.exe when updating.
+          $taskbar = "target/release/usage-taskbar.exe"
+          Copy-Item -LiteralPath $asset -Destination $taskbar -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $asset).Hash -ne (Get-FileHash -LiteralPath $taskbar).Hash) {
+            throw "The taskbar executable does not match the release build."
           }
 
       - name: Generate release notes
@@ -149,8 +155,9 @@ jobs:
           ) + $commits + @(
             "",
             "## Download",
-            "- ``usage-tray-rs.exe`` is the standalone Windows tray app.",
-            "- Earlier C# installations need to download this executable separately; see the README for migration details."
+            "- Download ``usage-taskbar.exe`` for a new installation.",
+            "- Existing Rust tray users receive the same taskbar app through ``usage-tray-rs.exe`` automatically.",
+            "- Earlier C# installations need to download the Rust app separately. See the README for migration details."
           )
           Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
 
@@ -168,6 +175,7 @@ jobs:
           }
           gh release create "${{ steps.version.outputs.version }}" `
             "target/release/usage-tray-rs.exe" `
+            "target/release/usage-taskbar.exe" `
             --title "${{ steps.version.outputs.version }}" `
             --notes-file "release_notes.md" `
             --target "${{ github.sha }}" `

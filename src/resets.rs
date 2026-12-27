@@ -265,24 +265,38 @@ impl ResetEngine {
         manual: bool,
         new_key: &mut dyn FnMut() -> Option<String>,
     ) -> Step {
-        let mut step = Step {
-            save_banked_resets: true,
-            ..Step::default()
-        };
+        let mut notices = Vec::new();
         let limit_resets = self
             .suppression
             .filter(self.limit_resets.observe(usage), now);
-        let banked_added = self.banked.observe(usage);
-
+        let (mut banked, banked_added) = self.refresh_banked(usage, settings, now, new_key);
         let threshold_alert = self.observe_thresholds(usage, settings);
         if threshold_alert.is_none() && manual && !limit_resets.any() && banked_added == 0 {
             // With no other news, a manual refresh is answered with the readings.
             let summary = Notification::info("Codex Usage", usage_summary(usage));
-            step.notifications.push(summary);
+            notices.push(summary);
         }
-        step.notifications.extend(threshold_alert);
-        step.notifications
-            .extend(limit_reset_notification(limit_resets));
+        notices.extend(threshold_alert);
+        notices.extend(limit_reset_notification(limit_resets));
+        notices.append(&mut banked.notifications);
+        banked.notifications = notices;
+        banked
+    }
+
+    /// Only a direct account response contains redemption IDs and expiry
+    /// times. The taskbar handles percentage alerts separately on local data.
+    pub fn refresh_banked(
+        &mut self,
+        usage: &Usage,
+        settings: &ResetSettings,
+        now: i64,
+        new_key: &mut dyn FnMut() -> Option<String>,
+    ) -> (Step, usize) {
+        let mut step = Step {
+            save_banked_resets: true,
+            ..Step::default()
+        };
+        let banked_added = self.banked.observe(usage);
         step.notifications.extend(banked_notification(
             banked_added,
             self.banked.available_count(),
@@ -300,7 +314,7 @@ impl ResetEngine {
 
         let attempt = &settings.auto_redeem_attempt;
         self.evaluate_redemption(Some(usage), settings, attempt, now, new_key, &mut step);
-        step
+        (step, banked_added)
     }
 
     /// Handles a failed refresh. `message` is the failure as shown to the

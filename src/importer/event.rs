@@ -2,12 +2,11 @@
 //!
 //! Codex appends a `token_count` event to a session's log whenever the server
 //! reports usage, and the event carries the account's rate limits as they
-//! stood at that moment. Only those percentages are read. The token totals in
-//! the same event are never turned into a percentage: the allowance they
-//! would have to be measured against is not known.
+//! stood at that moment. Only its rate limits are used. The token totals
+//! in the same event cannot be turned into a quota percentage.
 //!
-//! An event is judged against the live reading the import started from. That
-//! reading says which windows the signed-in account has and when each one
+//! Historical events are judged against the live reading at the start of
+//! the import. It says which windows the account has and when each one
 //! resets, which is what tells this account's earlier cycles apart from
 //! limits of another plan or of a cycle that has not begun.
 
@@ -20,6 +19,7 @@ use crate::timefmt::parse_rfc3339;
 /// Rate-limit events are far shorter than this. Longer lines hold tool output
 /// or attachments and are skipped without being parsed.
 pub(super) const MAX_LINE_BYTES: usize = 65_536;
+const EVENT_MARKERS: [&[u8]; 2] = [b"token_count", b"rate_limits"];
 /// The limit id of the account's own quota; other ids belong to extra models.
 const ACCOUNT_LIMIT_ID: &str = "codex";
 /// Two statements of the same deadline can differ by this much.
@@ -74,25 +74,36 @@ impl Criteria {
         self.earliest
     }
 
-    /// One window of an event from `event_at`, if it is a reading of a
-    /// window the account has now.
-    fn window(&self, source: &Map<String, Value>, event_at: i64) -> Option<LimitWindow> {
+    /// One account window, optionally restricted to the cycles and plan
+    /// known at the start of a historical import.
+    fn window(
+        source: &Map<String, Value>,
+        event_at: i64,
+        history: Option<&Self>,
+    ) -> Option<LimitWindow> {
         let minutes = whole_number(source.get("window_minutes")?)?;
         let used_percent = source.get("used_percent")?.as_f64()?;
         let resets_at = whole_number(source.get("resets_at")?)?;
         if !(0.0..=100.0).contains(&used_percent) {
             return None;
         }
-        let (window_minutes, live_reset) = match u32::try_from(minutes) {
-            Ok(FIVE_HOUR_MINUTES) => (FIVE_HOUR_MINUTES, self.five_hour_reset),
-            Ok(WEEKLY_MINUTES) => (WEEKLY_MINUTES, self.weekly_reset),
+        let window_minutes = match u32::try_from(minutes) {
+            Ok(minutes @ (FIVE_HOUR_MINUTES | WEEKLY_MINUTES)) => minutes,
             _ => return None,
         };
         // Earlier cycles are kept for learning. A window the signed-in
         // account lacks, or a cycle after the live one, is not its history.
-        let live_reset = live_reset?;
+        if let Some(criteria) = history {
+            let live_reset = match window_minutes {
+                FIVE_HOUR_MINUTES => criteria.five_hour_reset?,
+                _ => criteria.weekly_reset?,
+            };
+            if resets_at > live_reset.saturating_add(RESET_TOLERANCE_SECONDS) {
+                return None;
+            }
+        }
         let remaining = resets_at.checked_sub(event_at)?;
-        if remaining <= 0 || resets_at > live_reset.saturating_add(RESET_TOLERANCE_SECONDS) {
+        if remaining <= 0 {
             return None;
         }
         // No window promises a reset further away than its own length.
@@ -115,6 +126,38 @@ impl Criteria {
 /// The reading's time is the event's, cut to whole seconds, the precision of
 /// [`Usage::updated_at`].
 pub(super) fn parse_line(line: &str, criteria: &Criteria) -> Option<Usage> {
+    parse_account(
+        line,
+        criteria.earliest,
+        criteria.now.min(criteria.live_at),
+        Some(criteria),
+    )
+}
+
+/// Filter out unrelated session text before asking the JSON parser to read it.
+pub(super) fn event_text(line: &[u8]) -> Option<&str> {
+    if line.len() > MAX_LINE_BYTES
+        || !EVENT_MARKERS
+            .iter()
+            .all(|marker| line.windows(marker.len()).any(|part| part == *marker))
+    {
+        return None;
+    }
+    std::str::from_utf8(line).ok()
+}
+
+/// The taskbar can start from a recent, complete account event before it
+/// has a live reading to use as an import boundary.
+pub(crate) fn recent_usage(line: &[u8], earliest: i64, now: i64) -> Option<Usage> {
+    parse_account(event_text(line)?, earliest, now, None)
+}
+
+fn parse_account(
+    line: &str,
+    earliest: i64,
+    latest: i64,
+    history: Option<&Criteria>,
+) -> Option<Usage> {
     if line.len() > MAX_LINE_BYTES {
         return None;
     }
@@ -141,29 +184,47 @@ pub(super) fn parse_line(line: &str, criteria: &Criteria) -> Option<Usage> {
         return None;
     }
     let event_at = parse_rfc3339(timestamp)?;
-    if event_at < criteria.earliest || event_at > criteria.now || event_at > criteria.live_at {
+    if event_at < earliest || event_at > latest {
         return None;
     }
 
     let mut five_hour = None;
     let mut weekly = None;
     for name in ["primary", "secondary"] {
-        let window = limits
-            .get(name)
-            .and_then(Value::as_object)
-            .and_then(|source| criteria.window(source, event_at));
-        match window {
-            Some(window) if window.window_minutes == FIVE_HOUR_MINUTES => {
-                five_hour = five_hour.or(Some(window));
-            }
-            Some(window) => weekly = weekly.or(Some(window)),
-            None => {}
+        let Some(raw) = limits.get(name).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let window = raw
+            .as_object()
+            .and_then(|source| Criteria::window(source, event_at, history));
+        let Some(window) = window else {
+            history?;
+            continue;
+        };
+        let slot = if window.window_minutes == FIVE_HOUR_MINUTES {
+            &mut five_hour
+        } else {
+            &mut weekly
+        };
+        if history.is_none() && (slot.is_some() || window.resets_at? <= latest) {
+            return None;
         }
+        slot.get_or_insert(window);
     }
     if five_hour.is_none() && weekly.is_none() {
         return None;
     }
-    Some(Usage::from_windows(event_at, five_hour, weekly))
+    let mut usage = Usage::from_windows(event_at, five_hour, weekly);
+    usage.credits = crate::codex::parse_credits(limits);
+    if history.is_none() {
+        usage.plan_type = limits
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    Some(usage)
 }
 
 fn has_text(source: &Map<String, Value>, key: &str, expected: &str) -> bool {
@@ -257,6 +318,25 @@ pub(super) mod tests {
 
     fn parse(line: &str, current: &Usage, now: i64) -> Option<Usage> {
         parse_line(line, &Criteria::new(current, now, HORIZON)?)
+    }
+
+    #[test]
+    fn account_events_keep_the_reported_credit_balance_without_account_metadata() {
+        let live = current(NOW, NOW + HOUR, NOW + DAY);
+        let weekly = window(100.0, WEEKLY_MINUTES, NOW + DAY);
+        let line = event(NOW - MINUTE, None, Some(&weekly), Some("codex"));
+        let line = line.replace(
+            r#""rate_limits":{"#,
+            r#""rate_limits":{"credits":{"balance":"12.75","unlimited":false},"plan_type":"example","resets":[{"id":"ignored"}],"#,
+        );
+        let mut expected = Usage::from_windows(NOW - MINUTE, None, live.weekly.clone());
+        expected.weekly.as_mut().unwrap().used_percent = 100.0;
+        expected.credits = Some(crate::model::Credits::Balance(12.75));
+        assert_eq!(parse(&line, &live, NOW), Some(expected));
+        let invalid = line.replace("12.75", "-1");
+        assert_eq!(parse(&invalid, &live, NOW).unwrap().credits, None);
+        let unrelated = line.replace("codex", "other");
+        assert!(parse(&unrelated, &live, NOW).is_none());
     }
 
     #[test]

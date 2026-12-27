@@ -1,0 +1,231 @@
+//! Taskbar Widgets v1. UI Automation can wait for Explorer, which can in
+//! turn wait for our window procedure, so measurements run on their own thread.
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+use taskbar_widgets::{layout, Measurer, Place, Taskbar, Widget};
+
+// The default order starts at the tray and sorts by ID. The user's explicit
+// widget order and hidden flags always take priority.
+const ID: &str = "jeremygold02.usage";
+type Widths = Vec<(isize, u32)>;
+type Placements = HashMap<isize, (Place, Option<i32>)>;
+type Session = (Receiver<Widths>, Sender<Placements>);
+
+pub(super) enum Edge {
+    Right(i32),
+    Hidden,
+}
+
+pub(super) fn logical_width(width: i32, dpi: u32, inset: i32) -> u32 {
+    (width as u32 * 96).div_ceil(dpi) + inset as u32
+}
+
+pub(super) struct Layout {
+    tx: Option<Sender<Widths>>,
+    rx: Receiver<Placements>,
+    previous: Widths,
+    last: Option<Instant>,
+    placements: Placements,
+}
+
+impl Layout {
+    pub fn new() -> Self {
+        let (tx, requests) = mpsc::channel();
+        let (results, rx) = mpsc::channel();
+        // taskbar-widgets caches UI Automation objects in thread locals.
+        // Releasing them in a Windows thread detach callback can deadlock
+        // GDI+ shutdown under the loader lock. Keep one worker for the process,
+        // while each session still drops its own registration and measurers.
+        static WORKER: OnceLock<Sender<Session>> = OnceLock::new();
+        let worker = WORKER.get_or_init(|| {
+            let (tx, sessions) = mpsc::channel();
+            thread::spawn(move || {
+                for (requests, results) in sessions {
+                    coordinate(requests, results);
+                }
+            });
+            tx
+        });
+        let _ = worker.send((requests, results));
+        Self {
+            tx: Some(tx),
+            rx,
+            previous: Vec::new(),
+            last: None,
+            placements: Placements::new(),
+        }
+    }
+
+    pub fn request(&mut self, widths: Widths) {
+        if widths == self.previous
+            && (widths.is_empty()
+                || self
+                    .last
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(800)))
+        {
+            return;
+        }
+        self.previous.clone_from(&widths);
+        self.last = Some(Instant::now());
+        if let Some(tx) = &self.tx {
+            if tx.send(widths).is_err() {
+                self.placements.clear();
+            }
+        }
+    }
+
+    pub fn receive(&mut self) {
+        for result in self.rx.try_iter() {
+            self.placements = result;
+        }
+    }
+
+    pub fn right_edge(
+        &self,
+        parent: isize,
+        dpi: u32,
+        tray: Option<i32>,
+        fallback: i32,
+    ) -> Option<Edge> {
+        let (place, measured) = self.placements.get(&parent)?;
+        match place {
+            Place::Unknown => None,
+            Place::Hidden => Some(Edge::Hidden),
+            Place::At(slot) => {
+                let end = tray.or(*measured).unwrap_or(fallback);
+                Some(Edge::Right(layout::to_physical(end, dpi, slot).1))
+            }
+        }
+    }
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        // Allow the session to deregister without waiting on a slow Explorer.
+        self.tx.take();
+        while self.rx.recv_timeout(Duration::from_millis(250)).is_ok() {}
+    }
+}
+
+fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
+    let mut measurers = HashMap::<String, Measurer>::new();
+    let mut registration = None;
+    for mut widths in &requests {
+        // Don't replay old tile sizes after a slow Explorer response.
+        if let Some(latest) = requests.try_iter().last() {
+            widths = latest;
+        }
+        if widths.is_empty() {
+            registration = None;
+            measurers.clear();
+            let _ = results.send(Placements::new());
+            continue;
+        }
+        if registration.is_none() {
+            registration = Widget::register(ID).ok();
+        }
+        let Some(widget) = &registration else {
+            let _ = results.send(Placements::new());
+            continue;
+        };
+        let mut bars = Taskbar::all();
+        bars.retain(|bar| {
+            let Some((_, want)) = widths.iter().find(|(hwnd, _)| *hwnd == bar.hwnd() as isize)
+            else {
+                return false;
+            };
+            widget.set_width(bar.monitor(), *want, *want).is_ok()
+        });
+        // Account for a changed monitor selection and stale records after a crash.
+        let snapshot = widget.snapshot();
+        if let Some(own) = snapshot.input().widgets.iter().find(|w| w.id == ID) {
+            for old in &own.monitors {
+                if !bars.iter().any(|bar| bar.monitor() == old.monitor) {
+                    let _ = widget.remove_monitor(&old.monitor);
+                    measurers.remove(&old.monitor);
+                }
+            }
+        }
+        let mut placements = Placements::new();
+        for bar in &bars {
+            let name = bar.monitor();
+            let mut layout = snapshot.layout(name);
+            let mut tray = bar.tray_left();
+            if layout.is_leader(ID) || tray.is_none() {
+                let measurer = measurers.entry(name.to_owned()).or_default();
+                if let Some(m) = measurer.update(bar, &snapshot) {
+                    tray = Some(m.tray_left);
+                    if layout.is_leader(ID) && widget.set_space(name, m.space, m.reserved).is_ok() {
+                        layout = widget.snapshot().layout(name);
+                    }
+                }
+            }
+            placements.insert(bar.hwnd() as isize, (layout.place(ID), tray));
+        }
+        if results.send(placements).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layout::{Entry, Input, Record};
+    use taskbar_widgets::Slot;
+
+    #[test]
+    fn measurement_worker_accepts_a_new_session_after_deregistration() {
+        for _ in 0..2 {
+            let session = Layout::new();
+            // Empty requests release space without registering a real widget.
+            session.tx.as_ref().unwrap().send(Vec::new()).unwrap();
+            let result = session.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(result.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_order_keeps_usage_nearest_the_tray_at_both_dpis() {
+        let entry = |id: &str, want| Entry {
+            id: id.to_owned(),
+            alive: true,
+            monitors: vec![Record {
+                monitor: "screen".into(),
+                want: Some(want),
+                min: Some(want),
+            }],
+            ..Entry::default()
+        };
+        for (dpi, width, gap) in [(96, 74, 4), (120, 88, 5), (120, 183, 5)] {
+            let mut input = Input {
+                widgets: vec![
+                    entry("mertbak.battray", 220),
+                    entry(ID, logical_width(width, dpi, 0)),
+                ],
+                spaces: vec![("screen".into(), 950)],
+                ..Input::default()
+            };
+            let slot = |input: &Input, id: &str| -> Slot {
+                let Place::At(slot) = layout::compute(input, "screen").place(id) else {
+                    panic!("no slot")
+                };
+                slot
+            };
+            let (left, right) = layout::to_physical(2069, dpi, &slot(&input, ID));
+            let (_, battery_right) =
+                layout::to_physical(2069, dpi, &slot(&input, "mertbak.battray"));
+            assert_eq!(right, 2069 - gap);
+            assert!(right - left >= width);
+            assert!(left - battery_right >= gap);
+            input.widgets[0].alive = false;
+            assert_eq!(
+                layout::to_physical(2069, dpi, &slot(&input, ID)),
+                (left, right)
+            );
+        }
+    }
+}

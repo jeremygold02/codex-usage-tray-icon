@@ -41,6 +41,7 @@ pub struct PopupView {
     /// Oldest day first; empty hides the chart.
     pub daily: Vec<DailyBar>,
     pub rows: Vec<Row>,
+    pub credits: Option<String>,
     pub status: Option<String>,
     pub reset_count: usize,
     pub resets: Vec<ResetRow>,
@@ -66,6 +67,7 @@ impl PopupView {
                 "reset": row.reset,
                 "forecast": row.forecast,
             })).collect::<Vec<_>>(),
+            "credits": self.credits,
             "status": self.status,
             "resetCount": self.reset_count,
             "resets": self.resets.iter().map(|reset| json!({
@@ -112,6 +114,7 @@ impl PopupView {
                     })
                 })
                 .collect::<Option<_>>()?,
+            credits: optional_text("credits"),
             status: optional_text("status"),
             reset_count: usize::try_from(root.get("resetCount")?.as_u64()?).ok()?,
             resets: list("resets")?
@@ -171,6 +174,7 @@ pub mod tests {
                     forecast: "Estimated: Nov 3, 9:10 PM (32m)".to_string(),
                 },
             ],
+            credits: Some("1,234.57".to_string()),
             status: Some("Automatic refresh paused while Codex is not running.".to_string()),
             reset_count: 2,
             resets: vec![
@@ -193,6 +197,7 @@ pub mod tests {
 
         let bare = PopupView {
             updated: None,
+            credits: None,
             status: None,
             daily: Vec::new(),
             rows: Vec::new(),

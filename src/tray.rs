@@ -66,10 +66,8 @@ use crate::ipc::{
 use crate::localtime::{format_date, TimeZone};
 use crate::model::{LimitWindow, RedemptionOutcome, Usage};
 use crate::paths;
-use crate::resets::redemption::{AttemptStatus, AutoRedeemAttempt, RedemptionPlan};
-use crate::resets::{
-    self, Notification, NotificationKind, ResetEngine, ResetSettings, Step, TimerChange,
-};
+use crate::resets::redemption::RedemptionPlan;
+use crate::resets::{self, Notification, NotificationKind, ResetEngine, Step, TimerChange};
 use crate::settings::{self, IconMetric, Settings};
 use crate::settings_view::Status;
 use crate::settings_window;
@@ -322,21 +320,6 @@ impl App {
         }
     }
 
-    /// Writes the record of a redemption attempt to the settings file. The
-    /// record is what stops a restart from spending a second reset, so the
-    /// request is only sent once this has succeeded.
-    fn store_redemption_attempt(&mut self, attempt: &AutoRedeemAttempt) -> Result<(), String> {
-        let settings = &mut self.settings;
-        settings.auto_redeem_credit_id = attempt.credit_id.clone();
-        settings.auto_redeem_idempotency_key = attempt.idempotency_key.clone();
-        settings.auto_redeem_attempt_status =
-            attempt.status.map(|status| status.as_str().to_string());
-        settings.auto_redeem_last_attempt_ms = attempt
-            .last_attempt_utc
-            .map(|seconds| seconds.saturating_mul(1_000));
-        settings.save().map_err(|error| error.to_string())
-    }
-
     fn icon_spec(&self) -> IconSpec {
         let settings = &self.settings;
         let window = self
@@ -403,6 +386,9 @@ impl App {
                     }
                 }
                 lines.push("Codex Usage Remaining".to_string());
+                if let Some(credits) = usage.exhausted_credits(now) {
+                    lines.push(format!("Credits: {}", credits.label(false)));
+                }
                 if let Some(weekly) = &usage.weekly {
                     lines.push(format!("Weekly: {}", describe(weekly)));
                 }
@@ -532,6 +518,9 @@ impl App {
                 _ => Vec::new(),
             },
             rows,
+            credits: usage
+                .and_then(|usage| usage.exhausted_credits(now))
+                .map(|credits| credits.label(false)),
             status: self.status(provider),
             reset_count,
             resets,
@@ -539,31 +528,6 @@ impl App {
     }
 
     /// The settings the reset engine works from.
-    fn reset_settings(&self) -> ResetSettings {
-        ResetSettings {
-            threshold_notifications: self.settings.threshold_notifications,
-            critical_threshold: self.settings.critical_threshold,
-            low_threshold: self.settings.low_threshold,
-            reset_expiry_reminders: self.settings.reset_expiry_reminders,
-            reset_expiry_lead_hours: self.settings.reset_expiry_lead_hours,
-            auto_redeem_reset_credits: self.settings.auto_redeem_reset_credits,
-            auto_redeem_lead_minutes: self.settings.auto_redeem_lead_minutes,
-            auto_redeem_attempt: AutoRedeemAttempt {
-                credit_id: self.settings.auto_redeem_credit_id.clone(),
-                idempotency_key: self.settings.auto_redeem_idempotency_key.clone(),
-                status: self
-                    .settings
-                    .auto_redeem_attempt_status
-                    .as_deref()
-                    .and_then(AttemptStatus::parse),
-                last_attempt_utc: self
-                    .settings
-                    .auto_redeem_last_attempt_ms
-                    .map(|milliseconds| milliseconds.div_euclid(1_000)),
-            },
-        }
-    }
-
     /// True while the popup process is running. Forgets a process that exited.
     fn popup_alive(&mut self) -> bool {
         let running = self
@@ -609,11 +573,6 @@ pub fn request_exit() {
 /// downloaded update when the app exited in order to install it; the caller
 /// applies it once this process no longer holds the single-instance lock.
 pub fn run(startup: Startup) -> Option<StagedUpdate> {
-    if let (Some(data), Some(legacy)) = (paths::data_directory(), paths::legacy_data_directory()) {
-        // Without the directory the app still shows live usage; it only
-        // cannot keep caches, so a failure here is not fatal.
-        let _ = paths::prepare_data_directory(&data, &legacy);
-    }
     // SAFETY: standard window-class registration and message loop; every
     // pointer passed refers to a live local or a static string.
     unsafe {
@@ -707,7 +666,7 @@ pub fn run(startup: Startup) -> Option<StagedUpdate> {
         let needs_reading = with_app(|app| {
             !app.codex.refreshing
                 && app.codex.usage.is_none()
-                && app.reset_settings().needs_startup_refresh()
+                && app.settings.reset_settings().needs_startup_refresh()
         });
         if needs_reading == Some(true) {
             request_refresh(Provider::Codex, false);
@@ -763,7 +722,7 @@ unsafe extern "system" fn window_procedure(
                     KillTimer(hwnd, wparam);
                     let now = now_unix();
                     let step = with_app(|app| {
-                        let settings = app.reset_settings();
+                        let settings = app.settings.reset_settings();
                         let refreshing = app.codex.refreshing;
                         if wparam == TIMER_REMINDER {
                             app.resets.reminder_timer_fired(&settings, refreshing, now)
@@ -867,7 +826,7 @@ unsafe extern "system" fn window_procedure(
     }
 }
 
-fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+pub(crate) fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     // SAFETY: NOTIFYICONDATAW is plain data for which all-zero is valid.
     let mut data: NOTIFYICONDATAW = unsafe { zeroed() };
     data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -1225,7 +1184,8 @@ fn apply_startup_setting() {
 /// use the reset on a worker thread.
 fn start_redemption(plan: RedemptionPlan) {
     let saved = with_app(|app| {
-        app.store_redemption_attempt(&plan.attempt)
+        app.settings
+            .store_redemption_attempt(&plan.attempt)
             .map(|()| app.hwnd as usize)
     });
     match saved {
@@ -1253,8 +1213,8 @@ fn finish_redemption(outcome: RedemptionOutcome) {
         let save_error = app
             .resets
             .redemption_record(&outcome, now)
-            .and_then(|record| app.store_redemption_attempt(&record).err());
-        let settings = app.reset_settings();
+            .and_then(|record| app.settings.store_redemption_attempt(&record).err());
+        let settings = app.settings.reset_settings();
         let App {
             resets: engine,
             codex,
@@ -1291,7 +1251,7 @@ fn finish_codex_refresh(outcome: Result<Usage, String>) {
     let step = with_app(|app| {
         app.codex.refreshing = false;
         let announce = std::mem::take(&mut app.codex_announce);
-        let settings = app.reset_settings();
+        let settings = app.settings.reset_settings();
         match outcome {
             Ok(usage) => {
                 let step = app.resets.refresh_succeeded(
@@ -1398,7 +1358,7 @@ fn show_notification(notification: &Notification) {
 }
 
 /// Copies as much of `text` as fits, leaving room for the terminator.
-fn copy_text<const N: usize>(target: &mut [u16; N], text: &str) {
+pub(crate) fn copy_text<const N: usize>(target: &mut [u16; N], text: &str) {
     let mut length = 0;
     for unit in text.encode_utf16().take(target.len() - 1) {
         target[length] = unit;
@@ -1840,7 +1800,7 @@ fn schedule_codex() {
         // New thresholds or reminder lead times change what is due.
         let now = now_unix();
         let step = with_app(|app| {
-            let settings = app.reset_settings();
+            let settings = app.settings.reset_settings();
             let refreshing = app.codex.refreshing;
             let App { resets, codex, .. } = app;
             resets.settings_changed(codex.usage.as_ref(), &settings, refreshing, now)

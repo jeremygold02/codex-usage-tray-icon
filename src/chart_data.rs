@@ -166,6 +166,8 @@ pub struct ChartData {
     pub theme: ThemeChoice,
     /// Whether the quiet periods of a projection are highlighted.
     pub highlight_quiet_hours: bool,
+    /// Observed credit spending over the seven local days in daily history.
+    pub credits_used: Option<f64>,
     pub weekly: ChartWindow,
     /// Present only while the reading on display has a five-hour limit.
     pub five_hour: Option<ChartWindow>,
@@ -185,9 +187,18 @@ impl ChartData {
         now: i64,
     ) -> Self {
         let window = |weekly: bool| ChartWindow::build(store, usage, weekly, fresh, settings, now);
+        let credits_used = usage.and_then(|u| u.credits).and_then(|_| {
+            store
+                .daily_usage(now)
+                .iter()
+                .filter_map(|day| day.credits_used)
+                .reduce(|a, b| a + b)
+                .filter(|total| total.is_finite() && *total > 0.)
+        });
         Self {
             theme: settings.theme,
             highlight_quiet_hours: settings.highlight_quiet_hours,
+            credits_used,
             weekly: window(true),
             five_hour: usage
                 .is_some_and(|usage| usage.five_hour.is_some())
@@ -201,6 +212,7 @@ impl ChartData {
         Self {
             theme: ThemeChoice::System,
             highlight_quiet_hours: false,
+            credits_used: None,
             weekly: ChartWindow {
                 forecast: Forecast::NeedsRefresh.text(now),
                 ..ChartWindow::from_series(&ChartSeries::new(&[], true, now), None)
@@ -223,6 +235,7 @@ impl ChartData {
         json!({
             "theme": self.theme.name(),
             "highlightQuietHours": self.highlight_quiet_hours,
+            "creditsUsed": self.credits_used,
             "weekly": self.weekly.to_value(),
             "fiveHour": self.five_hour.as_ref().map(ChartWindow::to_value),
         })
@@ -239,6 +252,10 @@ impl ChartData {
                 .into_iter()
                 .find(|choice| choice.name() == theme)?,
             highlight_quiet_hours: root.get("highlightQuietHours")?.as_bool()?,
+            credits_used: match root.get("creditsUsed") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_f64().filter(|v| v.is_finite() && *v >= 0.)?),
+            },
             weekly: ChartWindow::from_value(root.get("weekly")?)?,
             five_hour: match root.get("fiveHour")? {
                 Value::Null => None,
@@ -545,6 +562,7 @@ pub mod tests {
         ChartData {
             theme: ThemeChoice::Dark,
             highlight_quiet_hours: false,
+            credits_used: None,
             weekly,
             five_hour: None,
         }
@@ -553,6 +571,7 @@ pub mod tests {
     fn weekly_sample(timestamp: i64, used: f64, reset: Option<i64>) -> HistorySample {
         HistorySample {
             timestamp_ms: timestamp * 1_000,
+            credit_balance: None,
             weekly: Some(HistoryWindow {
                 used_percent: used,
                 reset_at_ms: reset.map(|reset| reset * 1_000),
@@ -665,6 +684,7 @@ pub mod tests {
         let data = ChartData {
             theme: ThemeChoice::System,
             highlight_quiet_hours: true,
+            credits_used: Some(42.125),
             weekly,
             five_hour: Some(ChartWindow {
                 remaining_percent: None,
@@ -747,6 +767,7 @@ pub mod tests {
         let data = ChartData {
             theme: ThemeChoice::System,
             highlight_quiet_hours: false,
+            credits_used: Some(1234.56789),
             weekly: full_window(MAX_POINTS, MAX_PATH_POINTS),
             five_hour: Some(full_window(MAX_POINTS, MAX_PATH_POINTS)),
         };

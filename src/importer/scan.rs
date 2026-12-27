@@ -28,7 +28,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::model::Usage;
 
-use super::event::{parse_line, Criteria, MAX_LINE_BYTES};
+use super::event::{event_text, parse_line, Criteria, MAX_LINE_BYTES};
 
 /// The most readings one attempt returns, well beyond what four weeks of use
 /// produce. Past it the oldest make way.
@@ -37,9 +37,6 @@ const READ_BUFFER_BYTES: usize = 8_192;
 /// The folders of the Codex home that hold session logs.
 const LOG_FOLDERS: [&str; 2] = ["sessions", "archived_sessions"];
 const LOG_SUFFIX: &[u8] = b".jsonl";
-/// Every rate-limit event contains both. Looking for them first spares
-/// parsing the far more numerous lines of conversation.
-const EVENT_MARKERS: [&[u8]; 2] = [b"token_count", b"rate_limits"];
 
 /// What one scan attempt may spend before it stops and leaves the rest to
 /// the next attempt.
@@ -308,7 +305,7 @@ fn recent_logs(codex_home: &Path, earliest: SystemTime, limits: &Limits<'_>) -> 
     files
 }
 
-fn is_log_name(name: &OsStr) -> bool {
+pub(crate) fn is_log_name(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
     name.len() >= LOG_SUFFIX.len()
         && name[name.len() - LOG_SUFFIX.len()..].eq_ignore_ascii_case(LOG_SUFFIX)
@@ -329,7 +326,7 @@ fn system_time(unix_seconds: i64) -> Option<SystemTime> {
 
 /// Opens a log without getting in the way of Codex, which may be appending
 /// to it, renaming it or moving it to the archive at this moment.
-fn open_shared(path: &Path) -> io::Result<File> {
+pub(crate) fn open_shared(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -434,10 +431,7 @@ impl Reader<'_> {
     }
 
     fn add_line(&mut self, line: &[u8]) {
-        if !EVENT_MARKERS.iter().all(|marker| contains(line, marker)) {
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(line) else {
+        let Some(text) = event_text(line) else {
             return;
         };
         let Some(reading) = parse_line(text, &self.criteria) else {
@@ -463,11 +457,6 @@ impl Reader<'_> {
             }
         }
     }
-}
-
-fn contains(line: &[u8], marker: &[u8]) -> bool {
-    line.windows(marker.len())
-        .any(|candidate| candidate == marker)
 }
 
 #[cfg(test)]

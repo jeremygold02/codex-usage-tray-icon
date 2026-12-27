@@ -21,7 +21,7 @@ use crate::localtime::{
     hours_between, now_to_ms, seconds_to_ms, TimeZone, MS_PER_DAY, MS_PER_MINUTE, MS_PER_SECOND,
     TICKS_PER_MS,
 };
-use crate::model::{LimitWindow, Usage};
+use crate::model::{Credits, LimitWindow, Usage};
 
 /// How long readings are kept, and how far back routines are learned from.
 pub const RETENTION_DAYS: i64 = 28;
@@ -83,6 +83,8 @@ pub fn reset_after_seconds(limit: &LimitWindow, updated_at: i64) -> Option<i64> 
 pub struct HistorySample {
     /// Unix milliseconds.
     pub timestamp_ms: i64,
+    /// Remaining Codex credits, when the account reported a numeric balance.
+    pub credit_balance: Option<f64>,
     pub weekly: Option<HistoryWindow>,
     pub five_hour: Option<HistoryWindow>,
 }
@@ -216,13 +218,19 @@ fn sample_from(usage: &Usage, timestamp_ms: i64, imported: bool) -> HistorySampl
     };
     HistorySample {
         timestamp_ms,
+        credit_balance: match usage.credits {
+            Some(Credits::Balance(value)) if value.is_finite() && value >= 0.0 => Some(value),
+            _ => None,
+        },
         weekly: window(&usage.weekly),
         five_hour: window(&usage.five_hour),
     }
 }
 
 fn same_reading(left: &HistorySample, right: &HistorySample) -> bool {
-    same_window(&left.weekly, &right.weekly) && same_window(&left.five_hour, &right.five_hour)
+    left.credit_balance == right.credit_balance
+        && same_window(&left.weekly, &right.weekly)
+        && same_window(&left.five_hour, &right.five_hour)
 }
 
 fn same_window(left: &Option<HistoryWindow>, right: &Option<HistoryWindow>) -> bool {
@@ -310,6 +318,34 @@ impl HistoryStore {
         true
     }
 
+    /// Fold an independently maintained history into a temporary view after
+    /// saving this store's own samples. Neither file is written by the merge.
+    pub(crate) fn merge_for_display(&mut self, other: Vec<HistorySample>, now: i64) {
+        let now_ms = now_to_ms(now);
+        let mut merged = BTreeMap::new();
+        for sample in self.samples.drain(..).chain(other) {
+            if sample.timestamp_ms > now_ms + MS_PER_MINUTE {
+                continue;
+            }
+            let current = merged.entry(sample.timestamp_ms).or_insert(sample);
+            current.credit_balance = current.credit_balance.or(sample.credit_balance);
+            for weekly in [true, false] {
+                if let Some(window) = sample.window(weekly) {
+                    if current
+                        .window(weekly)
+                        .is_none_or(|w| w.is_imported && !window.is_imported)
+                    {
+                        current.set_window(weekly, Some(*window));
+                    }
+                }
+            }
+        }
+        self.samples = merged.into_values().collect();
+        self.drop_stale_imports(true);
+        self.drop_stale_imports(false);
+        self.prune(now_ms);
+    }
+
     /// Forgets every reading. The import stays marked as completed so cleared
     /// history is not quietly restored from the logs. Returns false when the
     /// empty history could not be saved.
@@ -322,7 +358,7 @@ impl HistoryStore {
         saved
     }
 
-    /// Merges readings recovered from logs and returns how many windows were
+    /// Merges readings recovered from logs and returns how many entries were
     /// added. Live readings win: an imported reading only fills a timestamp or
     /// window the history lacks, and imported values that contradict their
     /// neighbours are dropped as stale log entries.
@@ -362,6 +398,10 @@ impl HistoryStore {
                 }
                 Entry::Occupied(mut entry) => {
                     let existing = entry.get_mut();
+                    if existing.credit_balance.is_none() && imported.credit_balance.is_some() {
+                        existing.credit_balance = imported.credit_balance;
+                        added += 1;
+                    }
                     if existing.weekly.is_none() && imported.weekly.is_some() {
                         existing.weekly = imported.weekly;
                         added += 1;
@@ -446,6 +486,10 @@ impl HistoryStore {
             if sample.timestamp_ms > previous && sample.timestamp_ms <= now_ms + MS_PER_MINUTE {
                 previous = sample.timestamp_ms;
                 self.samples.push(sample);
+            } else if sample.timestamp_ms == previous {
+                if let Some(first) = self.samples.last_mut() {
+                    first.credit_balance = first.credit_balance.or(sample.credit_balance);
+                }
             }
         }
         let loaded_count = self.samples.len();
@@ -770,6 +814,68 @@ pub mod tests {
     }
 
     #[test]
+    fn credit_changes_survive_a_flat_limit_restart_and_retention() {
+        let directory = TempDir::new("credits");
+        let path = directory.file("history.json");
+        let mut store = open(&path);
+        let balances = [10.0, 9.75, 9.5, 9.25, 9.0, 0.0];
+        for (index, balance) in balances.into_iter().enumerate() {
+            let time = NOW - (5 - index as i64) * MINUTE;
+            let mut reading = snapshot(time, 100.0, Some(NOW + DAY));
+            reading.credits = Some(Credits::Balance(balance));
+            assert!(store.observe(&reading, NOW));
+        }
+        let reopened = open(&path);
+        assert_eq!(reopened.samples(), store.samples());
+        assert_eq!(reopened.samples().len(), balances.len());
+        let today = &reopened.daily_usage(NOW)[6];
+        assert_eq!(today.used_percent, Some(0.0));
+        assert_eq!(today.credits_used, Some(10.0));
+        let later = HistoryStore::open(&path, TimeZone::utc(), NOW + 28 * DAY);
+        assert_eq!(later.samples().len(), 1);
+        assert_eq!(later.samples()[0].credit_balance, Some(0.0));
+    }
+
+    #[test]
+    fn missing_or_invalid_balances_can_be_filled_without_overwriting_live_values() {
+        let directory = TempDir::new("merge-credits");
+        let path = directory.file("history.json");
+        let mut store = open(&path);
+        let mut reading = snapshot(NOW, 100.0, None);
+        for credits in [
+            Credits::Balance(f64::NAN),
+            Credits::Balance(f64::INFINITY),
+            Credits::Balance(-1.0),
+            Credits::Unlimited,
+        ] {
+            reading.credits = Some(credits);
+            assert_eq!(
+                sample_from(&reading, NOW * 1_000, false).credit_balance,
+                None
+            );
+        }
+        reading.credits = None;
+        assert!(store.observe(&reading, NOW));
+        reading.credits = Some(Credits::Balance(10.5));
+        let mut display = open(&path);
+        display.merge_for_display(vec![sample_from(&reading, NOW * 1_000, false)], NOW);
+        display.merge_for_display(store.samples().to_vec(), NOW);
+        assert_eq!(display.samples()[0].credit_balance, Some(10.5));
+        assert_eq!(open(&path).samples()[0].credit_balance, None);
+        let merged = [store.samples()[0], display.samples()[0]];
+        let duplicate = directory.file("duplicate.json");
+        assert!(history_file::write_samples(&duplicate, &merged));
+        assert_eq!(open(&duplicate).samples(), display.samples());
+        assert_eq!(
+            store.import(std::slice::from_ref(&reading), true, false, NOW),
+            1
+        );
+        reading.credits = Some(Credits::Balance(2.0));
+        assert_eq!(store.import(&[reading], true, false, NOW), 0);
+        assert_eq!(open(&path).samples()[0].credit_balance, Some(10.5));
+    }
+
+    #[test]
     fn readings_are_accepted_up_to_the_retention_and_clock_limits() {
         let directory = TempDir::new("limits");
         let mut store = open(&directory.file("history.json"));
@@ -839,6 +945,7 @@ pub mod tests {
         let full: Vec<HistorySample> = (0..MAX_SAMPLES as i64)
             .map(|index| HistorySample {
                 timestamp_ms: (first + index * 30) * 1_000,
+                credit_balance: None,
                 weekly: Some(HistoryWindow {
                     used_percent: (index % 100) as f64,
                     reset_at_ms: None,
