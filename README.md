@@ -2,9 +2,13 @@
 
 Codex Usage Tray shows Codex and Claude allowance directly on the Windows taskbar. Hover for details, click for estimates and history, or right-click for settings. The widget runs on its own. The older notification-area interface is available with `--tray`.
 
+> **Credits**
+>
+> [BatTray](https://github.com/MertBak/battray), the wireless device battery monitor by MertBak, was the main inspiration for how this widget looks and works. Its taskbar tiles, segmented bars, hover details and settings panel shaped the way Codex Usage Tray presents usage at a glance.
+
 ## Taskbar controls
 
-- **Appearance** controls theme, accent, tile background, size, format, position and monitors. On the right edge the widget shares space with [BatTray](https://github.com/MertBak/battray) through the [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol). With the default order, usage sits between BatTray and the notification area. Closing either widget frees its space. A custom widget order takes precedence. On narrower secondary displays, popups shrink by up to 10% to stay in proportion with the primary screen. Tile size is independent.
+- **Appearance** controls theme, accent, tile background, size, format, position and monitors. On the right edge the widget shares space with BatTray through the [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol). With the default order, usage sits between BatTray and the notification area. Closing either widget frees its space. A custom widget order takes precedence. On narrower secondary displays, popups shrink by up to 10% to stay in proportion with the primary screen. Tile size is independent.
 - **Floating** detaches one widget from all taskbars. Drag a tile off the taskbar or choose **Appearance → Position → Floating**. Drag either tile between monitors and release to save its position. **Always on top** is on by default. Drop the widget on a taskbar or choose **Dock left** or **Dock right** to return. If you previously selected **All** monitors, docking restores all copies.
 - **Usage** lets you show either provider, both, or the most recently active provider. **Active** keeps one tile visible across restarts and idle periods. It follows changes in usage or credit balance and switches away from an exhausted provider when the other has capacity. A positive or unlimited Codex credit balance counts as available. Account emails appear in the tooltip and details only. Choose weekly, five-hour or the most depleted allowance. With **Switch to Codex credits at 0%** enabled, a reported balance replaces the percentage when the selected allowance is exhausted.
 - **History** expands beneath each provider. The chart icon opens the longer timeline. Credit history uses decreases in recorded balances. Top-ups, unknown balances and missing days do not count as spending.
