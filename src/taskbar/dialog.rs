@@ -146,9 +146,14 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
         Rect::new(46., 0., 155., 45.),
         Align::Near,
     );
+    let heading = if app.temporarily_floating() {
+        "Waiting for taskbar".to_owned()
+    } else {
+        version::display(&version::current())
+    };
     label(
         g,
-        &version::display(&version::current()),
+        &heading,
         &f.bold,
         p.muted,
         Rect::new(198., 0., 154., 45.),
@@ -763,7 +768,7 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
         );
     }
     f.button(
-        if o.floating.is_some() {
+        if o.floating.is_some() || app.temporarily_floating() {
             "Exit widget"
         } else {
             "Exit taskbar widget"

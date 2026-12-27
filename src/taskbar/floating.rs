@@ -42,20 +42,14 @@ fn origin(point: i32, grab: f32, size: i32, min: i32, max: i32, fit: bool) -> i3
     }
 }
 
-pub(super) fn locate(
-    point: (i32, i32),
-    grab: (f32, f32),
-    logical_width: f32,
-    options: Options,
-    fit: bool,
-) -> Option<Dock> {
+fn monitor_info(point: (i32, i32)) -> Option<(MONITORINFO, u32)> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     let mut native = 96;
     // SAFETY: the monitor is queried only, with correctly sized local buffers.
-    let primary_width = unsafe {
+    unsafe {
         let monitor = MonitorFromPoint(
             POINT {
                 x: point.0,
@@ -68,6 +62,20 @@ pub(super) fn locate(
         }
         let mut dpi_y = 96;
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut native, &mut dpi_y);
+    }
+    Some((info, native))
+}
+
+pub(super) fn locate(
+    point: (i32, i32),
+    grab: (f32, f32),
+    logical_width: f32,
+    options: Options,
+    fit: bool,
+) -> Option<Dock> {
+    let (info, native) = monitor_info(point)?;
+    // SAFETY: read-only queries for the primary display.
+    let primary_width = unsafe {
         GetSystemMetrics(SM_CXSCREEN).max(1) as f32 * 96. / GetDpiForSystem().max(96) as f32
     };
     let dpi = (native * options.scale + 50) / 100;
@@ -90,6 +98,29 @@ pub(super) fn locate(
     })
 }
 
+// The primary desktop contains (0, 0) even when Explorer has no taskbar.
+// Leave space for custom bars that do not reserve a Windows work area.
+pub(super) fn fallback(width: f32, options: Options) -> Option<Dock> {
+    let (info, dpi) = monitor_info((0, 0))?;
+    let margin = (dpi / 6) as i32;
+    let (x, grip) = if options.left {
+        (info.rcWork.left + margin, 0.)
+    } else {
+        (info.rcWork.right - margin, 1.)
+    };
+    let y = (info.rcWork.bottom - margin).min(info.rcMonitor.bottom - 4 * margin);
+    locate((x, y), (grip, 1.), width, options, true)
+}
+
+impl Dock {
+    fn center(self) -> (i32, i32) {
+        (
+            self.x + (self.width + 1) / 2,
+            self.y + (self.height + 1) / 2,
+        )
+    }
+}
+
 pub(super) fn popup_y(anchor: RECT, work: RECT, height: i32, gap: i32) -> i32 {
     let above = work.bottom.min(anchor.top) - height - gap;
     let below = anchor.bottom.max(work.top) + gap;
@@ -105,7 +136,33 @@ pub(super) fn popup_y(anchor: RECT, work: RECT, height: i32, gap: i32) -> i32 {
 }
 
 impl Widget {
+    pub(super) fn temporarily_floating(&self) -> bool {
+        self.options.floating.is_none()
+            && self
+                .bars
+                .first()
+                .is_some_and(|bar| bar.dock.parent.is_null())
+    }
+
+    pub(super) unsafe fn force_floating(&mut self) {
+        let layout = super::render::layout(&self.feed, self.options);
+        let width = layout.last().map_or(70., |(_, r)| r.right());
+        if let Some(dock) = fallback(width, self.options) {
+            self.apply(Options {
+                floating: Some(dock.center()),
+                ..self.options
+            });
+        }
+    }
+
     pub(super) unsafe fn detach(&mut self) {
+        if self.temporarily_floating() {
+            self.apply(Options {
+                floating: Some(self.bars[0].dock.center()),
+                ..self.options
+            });
+            return;
+        }
         let mut rect = RECT::default();
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -188,7 +245,10 @@ impl Widget {
                 }
                 return false;
             }
-            if self.options.floating.is_none() && anchor::taskbar_at(point.0, point.1).is_some() {
+            if self.options.floating.is_none()
+                && !self.temporarily_floating()
+                && anchor::taskbar_at(point.0, point.1).is_some()
+            {
                 if released {
                     self.release_drag();
                 }
@@ -214,16 +274,13 @@ impl Widget {
                     self.options.monitor = monitor;
                 }
             } else {
-                self.options.floating = Some((
-                    dock.x + (dock.width + 1) / 2,
-                    dock.y + (dock.height + 1) / 2,
-                ));
+                self.options.floating = Some(dock.center());
             }
             if self.options.save().is_err() {
                 self.status = Some("Couldn’t save position");
             }
             self.tick(false, true);
-        } else if self.place_bars(vec![dock]) {
+        } else if self.place_bars(vec![dock], false) {
             if self.active.is_null() {
                 self.cancel_drag();
                 return true;
@@ -231,7 +288,6 @@ impl Widget {
             if GetCapture() != self.active {
                 SetCapture(self.active);
             }
-            self.draw_tiles();
         }
         true
     }

@@ -52,6 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, M
 /// Asks a running tray process to exit instead of starting one.
 const EXIT_ARGUMENT: &str = "--exit";
 const LEGACY_TRAY_ARGUMENT: &str = "--tray";
+const FLOATING_ARGUMENT: &str = "--floating";
 
 fn main() {
     // SAFETY: the call takes a constant and has no other preconditions.
@@ -104,6 +105,10 @@ fn main() {
     let legacy = arguments
         .iter()
         .any(|arg| arg.eq_ignore_ascii_case(LEGACY_TRAY_ARGUMENT));
+    let floating = !legacy
+        && arguments
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case(FLOATING_ARGUMENT));
     if exit {
         if legacy {
             tray::request_exit();
@@ -122,6 +127,9 @@ fn main() {
     let mutex = unsafe { CreateMutexW(null(), 1, name) };
     // SAFETY: reads the error the call above left on this thread.
     if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if floating {
+            taskbar::request_floating();
+        }
         // Someone started the new version by hand during an update's
         // hand-over. It is running, so the update still counts as installed.
         if let update::Startup::Updated(confirmation) = startup {
@@ -136,7 +144,7 @@ fn main() {
     let staged = if legacy {
         tray::run(startup)
     } else {
-        taskbar::run(startup)
+        taskbar::run(startup, floating)
     };
     if let Some(staged) = staged {
         // The version started next has to be able to take the lock.

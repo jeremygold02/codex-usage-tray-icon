@@ -11,7 +11,21 @@ use taskbar_widgets::{layout, Measurer, Place, Taskbar, Widget};
 // widget order and hidden flags always take priority.
 const ID: &str = "jeremygold02.usage";
 type Widths = Vec<(isize, u32)>;
-type Placements = HashMap<isize, (Place, Option<i32>)>;
+#[derive(Default)]
+struct Placements {
+    windows: HashMap<isize, (Place, Option<i32>)>,
+    hidden: bool,
+}
+
+// Place::Hidden also covers a widget squeezed out of the available space.
+// Only an explicit preference should prevent floating in that case.
+fn hidden_by_user(input: &layout::Input) -> bool {
+    input
+        .widgets
+        .iter()
+        .any(|w| w.id == ID && w.hidden == Some(1))
+}
+
 type Session = (Receiver<Widths>, Sender<Placements>);
 
 pub(super) enum Edge {
@@ -55,7 +69,7 @@ impl Layout {
             rx,
             previous: Vec::new(),
             last: None,
-            placements: Placements::new(),
+            placements: Placements::default(),
         }
     }
 
@@ -72,7 +86,7 @@ impl Layout {
         self.last = Some(Instant::now());
         if let Some(tx) = &self.tx {
             if tx.send(widths).is_err() {
-                self.placements.clear();
+                self.placements = Placements::default();
             }
         }
     }
@@ -83,6 +97,10 @@ impl Layout {
         }
     }
 
+    pub fn hidden(&self) -> bool {
+        self.placements.hidden
+    }
+
     pub fn right_edge(
         &self,
         parent: isize,
@@ -90,7 +108,7 @@ impl Layout {
         tray: Option<i32>,
         fallback: i32,
     ) -> Option<Edge> {
-        let (place, measured) = self.placements.get(&parent)?;
+        let (place, measured) = self.placements.windows.get(&parent)?;
         match place {
             Place::Unknown => None,
             Place::Hidden => Some(Edge::Hidden),
@@ -121,14 +139,14 @@ fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
         if widths.is_empty() {
             registration = None;
             measurers.clear();
-            let _ = results.send(Placements::new());
+            let _ = results.send(Placements::default());
             continue;
         }
         if registration.is_none() {
             registration = Widget::register(ID).ok();
         }
         let Some(widget) = &registration else {
-            let _ = results.send(Placements::new());
+            let _ = results.send(Placements::default());
             continue;
         };
         let mut bars = Taskbar::all();
@@ -149,7 +167,10 @@ fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
                 }
             }
         }
-        let mut placements = Placements::new();
+        let mut placements = Placements {
+            hidden: hidden_by_user(snapshot.input()),
+            ..Placements::default()
+        };
         for bar in &bars {
             let name = bar.monitor();
             let mut layout = snapshot.layout(name);
@@ -163,7 +184,9 @@ fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
                     }
                 }
             }
-            placements.insert(bar.hwnd() as isize, (layout.place(ID), tray));
+            placements
+                .windows
+                .insert(bar.hwnd() as isize, (layout.place(ID), tray));
         }
         if results.send(placements).is_err() {
             break;
@@ -184,8 +207,30 @@ mod tests {
             // Empty requests release space without registering a real widget.
             session.tx.as_ref().unwrap().send(Vec::new()).unwrap();
             let result = session.rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(result.is_empty());
+            assert!(result.windows.is_empty());
         }
+    }
+
+    #[test]
+    fn squeezing_out_a_widget_is_different_from_hiding_it() {
+        let mut input = Input {
+            widgets: vec![Entry {
+                id: ID.into(),
+                alive: true,
+                monitors: vec![Record {
+                    monitor: "screen".into(),
+                    want: Some(100),
+                    min: Some(100),
+                }],
+                ..Entry::default()
+            }],
+            spaces: vec![("screen".into(), 40)],
+            ..Input::default()
+        };
+        assert_eq!(layout::compute(&input, "screen").place(ID), Place::Hidden);
+        assert!(!hidden_by_user(&input));
+        input.widgets[0].hidden = Some(1);
+        assert!(hidden_by_user(&input));
     }
 
     #[test]

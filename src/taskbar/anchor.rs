@@ -4,14 +4,21 @@ mod shared;
 
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetWindowRgn, MonitorFromPoint, PtInRegion, MONITOR_DEFAULTTONULL,
+    RGN_ERROR,
+};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible,
+    FindWindowExW, FindWindowW, GetClientRect, GetWindowRect, IsWindowVisible,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +38,68 @@ impl Dock {
     pub fn scale(self) -> f32 {
         self.dpi as f32 / 96.0
     }
+
+    fn fits_taskbar(self, bar: RECT) -> bool {
+        let mut client = RECT::default();
+        let mut cloaked = 0u32;
+        // SAFETY: only query the candidate parent, which may have gone away.
+        unsafe {
+            if GetClientRect(self.parent, &mut client) == 0
+                || self.x < 0
+                || self.y < 0
+                || self.x + self.width > client.right
+                || self.y + self.height > client.bottom
+            {
+                return false;
+            }
+            DwmGetWindowAttribute(
+                self.parent,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            let center = POINT {
+                x: bar.left + self.x + self.width / 2,
+                y: bar.top + self.y + self.height / 2,
+            };
+            if cloaked != 0 || MonitorFromPoint(center, MONITOR_DEFAULTTONULL).is_null() {
+                return false;
+            }
+            // Rounded and segmented shells can report a full-width rectangle
+            // but clip child windows to a much smaller region.
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.is_null() {
+                return true;
+            }
+            let fits = GetWindowRgn(self.parent, region) == RGN_ERROR
+                || [self.width / 4, self.width / 2, 3 * self.width / 4]
+                    .into_iter()
+                    .all(|dx| PtInRegion(region, self.x + dx, self.y + self.height / 2) != 0);
+            DeleteObject(region);
+            fits
+        }
+    }
+}
+
+fn auto_hidden(bar: RECT) -> bool {
+    let center = POINT {
+        x: bar.left + (bar.right - bar.left) / 2,
+        y: bar.top + (bar.bottom - bar.top) / 2,
+    };
+    // An expanded custom bar can be unusable even with auto-hide enabled.
+    // Only exempt a collapsed strip or a bar that has slid off screen.
+    if bar.bottom - bar.top >= 16
+        && bar.right - bar.left >= 16
+        && !unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) }.is_null()
+    {
+        return false;
+    }
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only state query with a correctly sized buffer.
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE != 0 }
 }
 
 // Keep the popup's share of a narrower desktop close to the primary's.
@@ -164,18 +233,40 @@ fn position(
 
 pub struct Docking {
     shared: shared::Layout,
+    missing_since: Option<Instant>,
+    retracted: bool,
 }
 
 impl Docking {
     pub fn new() -> Self {
         Self {
             shared: shared::Layout::new(),
+            missing_since: None,
+            retracted: false,
         }
     }
 
     pub fn release(&mut self) {
+        self.missing_since = None;
         self.shared.receive();
         self.shared.request(Vec::new());
+    }
+
+    // Let Explorer rebuild its windows without flashing a second widget.
+    // A single usable dock is enough, even with "All" monitors selected.
+    pub fn should_float(&mut self, no_tiles: bool) -> bool {
+        self.fallback_due(
+            no_tiles && !self.shared.hidden() && !self.retracted,
+            Instant::now(),
+        )
+    }
+
+    fn fallback_due(&mut self, unavailable: bool, now: Instant) -> bool {
+        if !unavailable {
+            self.missing_since = None;
+            return false;
+        }
+        now.duration_since(*self.missing_since.get_or_insert(now)) >= Duration::from_secs(2)
     }
 
     pub fn locate(
@@ -187,6 +278,7 @@ impl Docking {
         inset: i32,
     ) -> Vec<Dock> {
         self.shared.receive();
+        self.retracted = false;
         let mut requested = Vec::new();
         let bars = taskbars();
         let Some(&(primary, bounds)) = bars.first() else {
@@ -210,6 +302,8 @@ impl Docking {
                     return None;
                 }
                 let available = bar.bottom - bar.top;
+                let retracted = auto_hidden(bar);
+                self.retracted |= retracted;
                 if available < 16 || bar.right - bar.left < available {
                     return None;
                 }
@@ -263,7 +357,7 @@ impl Docking {
                         px(inset as f32),
                     )?,
                 };
-                Some(Dock {
+                let dock = Dock {
                     parent,
                     topmost: false,
                     x: x - bar.left,
@@ -272,7 +366,9 @@ impl Docking {
                     height,
                     dpi,
                     popup_dpi: popup_dpi(native, bar.right - bar.left, primary_width),
-                })
+                };
+                // Keep a child attached during ordinary Explorer auto-hide.
+                (retracted || dock.fits_taskbar(bar)).then_some(dock)
             })
             .collect();
         self.shared.request(requested);
@@ -283,6 +379,76 @@ impl Docking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_window_region_can_clip_an_otherwise_valid_slot() {
+        use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+        // SAFETY: the hidden test window belongs to this thread. Windows takes
+        // ownership of its region when SetWindowRgn succeeds.
+        unsafe {
+            let parent = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                48,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!parent.is_null());
+            let bar = RECT {
+                right: 400,
+                bottom: 48,
+                ..RECT::default()
+            };
+            let dock = Dock {
+                parent,
+                topmost: false,
+                x: 200,
+                y: 6,
+                width: 146,
+                height: 36,
+                dpi: 96,
+                popup_dpi: 96,
+            };
+            assert!(dock.fits_taskbar(bar));
+            assert!(!Dock { x: -5, ..dock }.fits_taskbar(bar));
+            assert!(!Dock { x: 300, ..dock }.fits_taskbar(bar));
+            assert_ne!(SetWindowRgn(parent, CreateRectRgn(0, 0, 290, 48), 0), 0);
+            assert!(!dock.fits_taskbar(bar));
+            assert!(Dock { x: 20, ..dock }.fits_taskbar(bar));
+            assert_ne!(DestroyWindow(parent), 0);
+        }
+    }
+
+    #[test]
+    fn fallback_waits_for_explorer_and_clears_after_recovery_or_detach() {
+        let mut docking = Docking::new();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!docking.fallback_due(true, start));
+        assert!(!docking.fallback_due(true, at(1)));
+        assert!(!docking.fallback_due(false, at(2)));
+        assert!(!docking.fallback_due(true, at(3)));
+        assert!(docking.fallback_due(true, at(5)));
+        assert!(docking.fallback_due(true, at(50)));
+        docking.retracted = true;
+        assert!(!docking.should_float(true));
+        assert!(docking.missing_since.is_none());
+        docking.retracted = false;
+        assert!(!docking.fallback_due(false, at(51)));
+        assert!(!docking.fallback_due(true, at(60)));
+        docking.release();
+        assert!(!docking.fallback_due(true, at(70)));
+    }
 
     #[test]
     fn popup_matches_the_primary_proportion_with_bounded_dpi_adjustment() {

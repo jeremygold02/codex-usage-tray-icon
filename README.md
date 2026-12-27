@@ -60,6 +60,12 @@ Already running the Rust tray app? Its [built-in updater](#updates) can install 
 - **Dock left** and **Dock right** let you pick one monitor or **All** and adjust the edge offset. On the right, the widget shares space with BatTray through the [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol). By default, usage sits between BatTray and the notification area. If BatTray closes, the tiles move into the free space. A custom widget order takes precedence.
 - **Floating** gives you one movable widget and remembers where you leave it. **Always on top** starts enabled. If you had selected **All**, docking again restores the copies on each taskbar.
 
+#### Custom taskbars
+
+If none of your selected taskbars can display the tiles for two seconds, one widget floats near the bottom of the primary display. Settings shows **Waiting for taskbar**. When a usable taskbar returns, the widget docks again with your saved side and monitor choices. To keep it floating, drag it to a new spot on the desktop or choose **Appearance → Position → Floating**.
+
+If a custom shell covers the tiles even though Windows reports them as visible, run `.\usage-taskbar.exe --floating` from the installation folder in PowerShell. For an upgraded Rust tray installation, use `.\usage-tray-rs.exe --floating`. This also works while the widget is running.
+
 ### Usage and alerts
 
 | Usage | Alerts |
@@ -184,6 +190,7 @@ The Codex CLI manages its own sign-in. The Claude integration reads `%USERPROFIL
 
 | Symptom | What to try |
 | --- | --- |
+| The widget disappeared after an update | Give it a few seconds to float. If it stays hidden, use the [custom taskbar recovery command](#custom-taskbars). |
 | Codex is unavailable | Run `codex --version` and `codex login` as the same Windows user. Restart the widget after changing `PATH`. If the app server times out or returns no primary limits, update the CLI and refresh. |
 | Claude is unavailable | Run `claude auth login` in Windows. Check `CLAUDE_CONFIG_DIR` if you use a custom profile. Allow a server cooldown to finish before retrying. |
 | Only one tile appears | Check **Usage → Providers**. **Active** intentionally keeps one tile visible, including after a restart. Choose **Both** to pin the pair. |
@@ -200,6 +207,7 @@ Only one interface can run at a time. Exit the running one before switching. Sub
 | PowerShell command | Action |
 | --- | --- |
 | `.\usage-taskbar.exe` | Start the taskbar or floating widget with the saved settings |
+| `.\usage-taskbar.exe --floating` | Move the widget to the primary screen and save Floating mode |
 | `.\usage-taskbar.exe --exit` | Close the widget |
 | `.\usage-taskbar.exe --tray` | Start the legacy notification-area interface |
 | `.\usage-taskbar.exe --tray --exit` | Close the legacy interface |

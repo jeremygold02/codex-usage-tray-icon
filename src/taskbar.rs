@@ -38,14 +38,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{ShellExecuteW, NIN_BALLOONUSERCLICK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
-    GetCursorPos, GetMessageW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetParent, SetTimer, SetWindowLongW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, GA_PARENT, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETCLIENTAREAANIMATION,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetParent, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, GA_PARENT,
+    GWL_STYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::gfx::{paint_layer, GdiPlus};
@@ -59,6 +60,7 @@ const TILES: PCWSTR = w!("UsageTaskbar.Tiles");
 const TIP: PCWSTR = w!("UsageTaskbar.Tip");
 const PANEL: PCWSTR = w!("UsageTaskbar.Panel");
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_FLOAT: u32 = WM_APP + 0x40;
 const TICK_MS: u32 = 400;
 const SPINNER_TIMER: usize = 2;
 const DRAG_TIMER: usize = 3;
@@ -131,20 +133,28 @@ struct Widget {
     minute: i64,
 }
 
-pub fn request_exit() {
+fn request(message: u32) {
     // SAFETY: the distinct host class keeps widget exits separate from tray exits.
     unsafe {
         let host = FindWindowW(HOST, null());
         if !host.is_null() {
-            PostMessageW(host, WM_CLOSE, 0, 0);
+            PostMessageW(host, message, 0, 0);
         }
     }
 }
 
-pub fn run(startup: update::Startup) -> Option<update::StagedUpdate> {
+pub fn request_exit() {
+    request(WM_CLOSE);
+}
+
+pub fn request_floating() {
+    request(WM_FLOAT);
+}
+
+pub fn run(startup: update::Startup, floating: bool) -> Option<update::StagedUpdate> {
     let _graphics = GdiPlus::start()?;
     // SAFETY: the host and all UI windows belong to the message-loop thread.
-    unsafe { run_windows(startup) }
+    unsafe { run_windows(startup, floating) }
 }
 
 unsafe fn create(class: PCWSTR, style: u32) -> HWND {
@@ -164,7 +174,7 @@ unsafe fn create(class: PCWSTR, style: u32) -> HWND {
     )
 }
 
-unsafe fn run_windows(startup: update::Startup) -> Option<update::StagedUpdate> {
+unsafe fn run_windows(startup: update::Startup, floating: bool) -> Option<update::StagedUpdate> {
     for name in [HOST, TILES, TIP, PANEL] {
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(null()),
@@ -217,7 +227,11 @@ unsafe fn run_windows(startup: update::Startup) -> Option<update::StagedUpdate> 
         app.options.hotkey = false;
         app.status = Some("Shortcut in use");
     }
-    app.tick(false, true);
+    if floating {
+        app.force_floating();
+    } else {
+        app.tick(false, true);
+    }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     // Explorer may be restarting. The live host and its timer can reattach
     // the tiles independently of the updater's confirmation deadline.
@@ -261,6 +275,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if matches!(
         msg,
         WM_TIMER
+            | WM_FLOAT
             | WM_LBUTTONDOWN
             | WM_LBUTTONUP
             | WM_CAPTURECHANGED
@@ -308,6 +323,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 WM_HOTKEY if hwnd == app.host => app.toggle(Page::Usage),
+                WM_FLOAT if hwnd == app.host => app.force_floating(),
                 alerts::WM_NOTIFICATION
                     if hwnd == app.host && lp as u32 == NIN_BALLOONUSERCLICK =>
                 {
@@ -493,14 +509,11 @@ impl Widget {
             self.docking
                 .locate(width, opts.scale, opts.left, opts.monitor, opts.inset)
         };
-        let moved = self.place_bars(docks);
+        let moved = self.place_bars(docks, redraw);
         if self.bars.is_empty() {
             self.dismiss();
             ShowWindow(self.tip, SW_HIDE);
             return;
-        }
-        if moved || redraw {
-            self.draw_tiles();
         }
         if self.page.is_some() && outside_click(self.panel, self.active) {
             self.dismiss();
@@ -510,46 +523,29 @@ impl Widget {
         }
     }
 
-    unsafe fn place_bars(&mut self, docks: Vec<Dock>) -> bool {
+    unsafe fn place_bars(&mut self, mut docks: Vec<Dock>, redraw: bool) -> bool {
         let old_count = self.bars.len();
         self.bars.retain(|b| {
             IsWindow(b.hwnd) != 0
                 && (b.dock.parent.is_null() || GetAncestor(b.hwnd, GA_PARENT) == b.dock.parent)
-                && docks.iter().any(|d| d.parent == b.dock.parent)
         });
-        let mut moved = old_count != self.bars.len();
-        for dock in docks {
-            let bar = if let Some(bar) = self.bars.iter_mut().find(|b| b.dock.parent == dock.parent)
-            {
-                if bar.dock == dock {
-                    continue;
+        let mut moved = false;
+        // Keep a working floating window until a real child has been shown.
+        // Failed retries must not replace the window under the user's cursor.
+        docks.retain(|dock| self.show_bar(*dock, redraw, &mut moved));
+        if self.options.floating.is_none()
+            && !self.drag.is_some_and(|drag| drag.moving)
+            && self.docking.should_float(docks.is_empty())
+        {
+            let width = self.layout.last().map_or(70., |(_, r)| r.right());
+            if let Some(dock) = floating::fallback(width, self.options) {
+                if self.show_bar(dock, redraw, &mut moved) {
+                    docks.push(dock);
                 }
-                bar.dock = dock;
-                bar
-            } else {
-                let Some(bar) = Bar::attach(dock) else {
-                    continue;
-                };
-                self.bars.push(bar);
-                self.bars.last_mut().unwrap()
-            };
-            SetWindowPos(
-                bar.hwnd,
-                if !dock.parent.is_null() {
-                    HWND_TOP
-                } else if dock.topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                },
-                dock.x,
-                dock.y,
-                dock.width,
-                dock.height,
-                SWP_NOACTIVATE,
-            );
-            moved = true;
+            }
         }
+        self.bars.retain(|bar| docks.contains(&bar.dock));
+        moved |= old_count != self.bars.len();
         if !self.bars.iter().any(|b| b.hwnd == self.active) {
             self.active = self.bars.first().map_or(null_mut(), |b| b.hwnd);
         }
@@ -559,16 +555,63 @@ impl Widget {
         moved
     }
 
-    unsafe fn draw_tiles(&self) {
-        for bar in &self.bars {
-            let dock = bar.dock;
-            let hover = self.hover.filter(|_| bar.hwnd == self.active);
-            if paint_layer(bar.hwnd, dock.width, dock.height, dock.scale(), |g| {
-                render::tiles(g, self, hover)
-            }) {
-                ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+    unsafe fn show_bar(&mut self, dock: Dock, redraw: bool, moved: &mut bool) -> bool {
+        let index = self.bars.iter().position(|b| b.dock.parent == dock.parent);
+        let changed = index.is_none_or(|i| self.bars[i].dock != dock);
+        let i = if let Some(i) = index {
+            self.bars[i].dock = dock;
+            i
+        } else {
+            let Some(bar) = Bar::attach(dock) else {
+                return false;
+            };
+            self.bars.push(bar);
+            self.bars.len() - 1
+        };
+        let bar = &self.bars[i];
+        if changed {
+            let after = if !dock.parent.is_null() {
+                HWND_TOP
+            } else if dock.topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            if SetWindowPos(
+                bar.hwnd,
+                after,
+                dock.x,
+                dock.y,
+                dock.width,
+                dock.height,
+                SWP_NOACTIVATE,
+            ) == 0
+            {
+                return false;
             }
         }
+        if (changed || redraw) && !self.paint_bar(bar, !changed) {
+            return false;
+        }
+        if IsWindowVisible(bar.hwnd) == 0 {
+            return false;
+        }
+        *moved |= changed;
+        true
+    }
+
+    unsafe fn paint_bar(&self, bar: &Bar, allow_hover: bool) -> bool {
+        let dock = bar.dock;
+        let hover = self
+            .hover
+            .filter(|_| allow_hover && bar.hwnd == self.active);
+        if !paint_layer(bar.hwnd, dock.width, dock.height, dock.scale(), |g| {
+            render::tiles(g, self, hover)
+        }) {
+            return false;
+        }
+        ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+        true
     }
 
     fn panel_scale(&self) -> f32 {
@@ -716,7 +759,9 @@ impl Widget {
                 self.active = hwnd;
             }
             self.hover = hover;
-            self.draw_tiles();
+            for bar in &self.bars {
+                self.paint_bar(bar, true);
+            }
             if self.page.is_none() {
                 self.draw_popup();
             }
