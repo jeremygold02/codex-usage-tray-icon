@@ -35,6 +35,7 @@ pub enum Action {
     CreditHistory(bool),
     Day(Provider, usize),
     Set(Options),
+    Float,
     Startup,
     Preview,
     ClaudeUsage,

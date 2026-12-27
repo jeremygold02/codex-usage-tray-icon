@@ -117,6 +117,9 @@ pub struct Options {
     pub left: bool,
     pub monitor: usize,
     pub inset: i32,
+    /// Center in signed desktop pixels. A missing position means docked.
+    pub floating: Option<(i32, i32)>,
+    pub always_on_top: bool,
     pub tips: bool,
     pub resets: bool,
     pub updated: bool,
@@ -299,6 +302,8 @@ impl Options {
             left: v["left"].as_bool().unwrap_or(false),
             monitor: v["monitor"].as_u64().filter(|n| *n <= 32).unwrap_or(1) as usize,
             inset: v["inset"].as_i64().unwrap_or(0).clamp(0, 100) as i32,
+            floating: serde_json::from_value(v["floating"].clone()).ok(),
+            always_on_top: v["alwaysOnTop"].as_bool().unwrap_or(true),
             tips: v["hoverTips"].as_bool().unwrap_or(true),
             resets: v["resetTimes"].as_bool().unwrap_or(true),
             updated: v["lastUpdated"].as_bool().unwrap_or(true),
@@ -351,6 +356,7 @@ impl Options {
             "background":format!("{:?}",self.background), "accent":self.accent, "brand":self.brand,
             "style":format!("{:?}",self.style), "scale":self.scale, "left":self.left,
             "monitor":self.monitor, "inset":self.inset, "hoverTips":self.tips,
+            "floating":self.floating, "alwaysOnTop":self.always_on_top,
             "resetTimes":self.resets, "lastUpdated":self.updated,
             "refresh":self.refresh, "animations":format!("{:?}",self.animations),
             "hotkey":self.hotkey, "low":self.low, "critical":self.critical,
@@ -441,10 +447,11 @@ mod tests {
             60
         );
         let defaults = Options::decode(
-            &json!({"scale":0,"monitor":77,"accent":300,"style":"unknown","refresh":1}),
+            &json!({"scale":0,"monitor":77,"accent":300,"style":"unknown","refresh":1,"floating":[0,"x"]}),
             IconMetric::Auto,
         );
         assert_eq!(defaults, Options::decode(&Value::Null, IconMetric::Auto));
+        assert!(defaults.floating.is_none() && defaults.always_on_top);
         assert!(
             !defaults.hotkey
                 && defaults.low == 20
@@ -469,6 +476,8 @@ mod tests {
             left: true,
             monitor: 0,
             inset: 15,
+            floating: Some((-1350, 920)),
+            always_on_top: false,
             tips: false,
             resets: false,
             updated: false,

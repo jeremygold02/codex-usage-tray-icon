@@ -16,7 +16,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dock {
+    /// A null parent denotes a floating, top-level tile window.
     pub parent: HWND,
+    pub topmost: bool,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -33,7 +35,7 @@ impl Dock {
 
 // Keep the popup's share of a narrower desktop close to the primary's.
 // Limit the adjustment so an ultrawide primary can't shrink text indefinitely.
-fn popup_dpi(native: u32, width: i32, primary_logical_width: f32) -> u32 {
+pub(super) fn popup_dpi(native: u32, width: i32, primary_logical_width: f32) -> u32 {
     let proportional = width as f32 * 96. / primary_logical_width;
     (proportional.round() as u32).clamp((native * 9).div_ceil(10), native)
 }
@@ -88,6 +90,13 @@ fn taskbars() -> Vec<(HWND, RECT)> {
 
 pub fn monitor_count() -> usize {
     taskbars().len()
+}
+
+pub(super) fn taskbar_at(x: i32, y: i32) -> Option<usize> {
+    taskbars()
+        .iter()
+        .position(|(_, r)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        .map(|i| i + 1)
 }
 
 fn selected_monitor(monitor: usize, count: usize) -> usize {
@@ -162,6 +171,11 @@ impl Docking {
         Self {
             shared: shared::Layout::new(),
         }
+    }
+
+    pub fn release(&mut self) {
+        self.shared.receive();
+        self.shared.request(Vec::new());
     }
 
     pub fn locate(
@@ -251,6 +265,7 @@ impl Docking {
                 };
                 Some(Dock {
                     parent,
+                    topmost: false,
                     x: x - bar.left,
                     y: (available - height) / 2,
                     width,

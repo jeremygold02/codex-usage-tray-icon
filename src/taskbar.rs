@@ -1,11 +1,12 @@
-//! Standalone taskbar mode. A hidden host survives Explorer restarts. Only
-//! the two tiles are children of the shell, so they follow taskbar auto-hide.
+//! A hidden host survives Explorer restarts. Docked tiles follow taskbar
+//! auto-hide. A detached widget uses one top-level window on the desktop.
 mod accounts;
 mod alerts;
 mod anchor;
 mod banked;
 mod data;
 mod dialog;
+mod floating;
 mod history;
 mod local;
 mod options;
@@ -40,11 +41,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetParent, SetTimer, SetWindowLongW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, GA_PARENT, GWL_STYLE,
-    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::gfx::{paint_layer, GdiPlus};
@@ -60,6 +61,7 @@ const PANEL: PCWSTR = w!("UsageTaskbar.Panel");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TICK_MS: u32 = 400;
 const SPINNER_TIMER: usize = 2;
+const DRAG_TIMER: usize = 3;
 const HOVER_SECONDS: f32 = 0.15;
 
 thread_local! {
@@ -89,6 +91,9 @@ impl Bar {
         if hwnd.is_null() {
             return None;
         }
+        if dock.parent.is_null() {
+            return Some(Self { hwnd, dock });
+        }
         SetWindowLongW(hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS) as i32);
         SetParent(hwnd, dock.parent);
         let bar = Self { hwnd, dock };
@@ -103,6 +108,7 @@ struct Widget {
     bars: Vec<Bar>,
     docking: anchor::Docking,
     active: HWND,
+    drag: Option<floating::Drag>,
     layout: Vec<(Provider, Rect)>,
     hover: Option<Provider>,
     page: Option<Page>,
@@ -185,6 +191,7 @@ unsafe fn run_windows(startup: update::Startup) -> Option<update::StagedUpdate> 
         bars: Vec::new(),
         docking: anchor::Docking::new(),
         active: null_mut(),
+        drag: None,
         layout: vec![],
         hover: None,
         page: None,
@@ -254,7 +261,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if matches!(
         msg,
         WM_TIMER
+            | WM_LBUTTONDOWN
             | WM_LBUTTONUP
+            | WM_CAPTURECHANGED
+            | WM_CANCELMODE
             | WM_RBUTTONUP
             | WM_MBUTTONUP
             | WM_MOUSEMOVE
@@ -276,6 +286,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             let on_bar = app.bars.iter().any(|bar| bar.hwnd == hwnd);
             match msg {
+                WM_TIMER if hwnd == app.host && wp == DRAG_TIMER => {
+                    app.track_drag(GetAsyncKeyState(VK_LBUTTON.into()) >= 0);
+                }
                 WM_TIMER if hwnd == app.host && wp == SPINNER_TIMER => {
                     if app.spinner.is_some() || app.refresh_hover.is_some() {
                         if app.refresh_hover.is_some_and(|(start, _)| {
@@ -310,7 +323,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 WM_KEYDOWN if hwnd == app.panel && wp == 0x1B => app.dismiss(),
                 WM_KEYDOWN if hwnd == app.panel && wp == 0x74 => app.tick(true, false),
                 WM_MBUTTONUP if on_bar => app.tick(true, false),
+                WM_LBUTTONDOWN if on_bar => app.begin_drag(hwnd),
+                WM_CANCELMODE | WM_CAPTURECHANGED if on_bar && app.drag.is_some() => {
+                    app.cancel_drag();
+                }
                 WM_LBUTTONUP | WM_RBUTTONUP if on_bar => {
+                    if msg == WM_LBUTTONUP && app.track_drag(true) {
+                        return true;
+                    }
                     app.active = hwnd;
                     app.toggle(if msg == WM_LBUTTONUP {
                         Page::Usage
@@ -323,6 +343,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         app.invoke(action);
                     }
                 }
+                WM_MOUSEMOVE | WM_MOUSELEAVE if on_bar && app.drag.is_some() => {}
                 WM_MOUSEMOVE | WM_MOUSELEAVE if on_bar || hwnd == app.panel => {
                     app.hover_at(hwnd, (msg == WM_MOUSEMOVE).then_some(lp));
                 }
@@ -458,9 +479,20 @@ impl Widget {
         let width = layout.last().map_or(70., |(_, r)| r.right());
         redraw |= layout != self.layout;
         self.layout = layout;
-        let docks = self
-            .docking
-            .locate(width, opts.scale, opts.left, opts.monitor, opts.inset);
+        if self.drag.is_some_and(|drag| drag.moving) {
+            // The drag timer positions the window until the button is released.
+            return;
+        }
+        let docks = if let Some(center) = opts.floating {
+            self.docking.release();
+            let Some(dock) = floating::locate(center, (0.5, 0.5), width, opts, true) else {
+                return;
+            };
+            vec![dock]
+        } else {
+            self.docking
+                .locate(width, opts.scale, opts.left, opts.monitor, opts.inset)
+        };
         let moved = self.place_bars(docks);
         if self.bars.is_empty() {
             self.dismiss();
@@ -482,7 +514,7 @@ impl Widget {
         let old_count = self.bars.len();
         self.bars.retain(|b| {
             IsWindow(b.hwnd) != 0
-                && GetAncestor(b.hwnd, GA_PARENT) == b.dock.parent
+                && (b.dock.parent.is_null() || GetAncestor(b.hwnd, GA_PARENT) == b.dock.parent)
                 && docks.iter().any(|d| d.parent == b.dock.parent)
         });
         let mut moved = old_count != self.bars.len();
@@ -503,7 +535,13 @@ impl Widget {
             };
             SetWindowPos(
                 bar.hwnd,
-                HWND_TOP,
+                if !dock.parent.is_null() {
+                    HWND_TOP
+                } else if dock.topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
                 dock.x,
                 dock.y,
                 dock.width,
@@ -583,12 +621,7 @@ impl Widget {
         let x = ((anchor.left + anchor.right - width) / 2)
             .min(work.right - width - margin)
             .max(work.left + margin);
-        let above = work.bottom.min(anchor.top) - height - margin;
-        let y = if above >= work.top {
-            above
-        } else {
-            anchor.bottom.max(work.top) + margin
-        };
+        let y = floating::popup_y(anchor, work, height, margin);
         SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
 
         let mut hits = vec![];
@@ -762,6 +795,7 @@ impl Widget {
                 self.history.open(self.host, p);
             }
             Action::Set(options) => self.apply(options),
+            Action::Float => self.detach(),
             Action::Defaults => self.apply(Options::defaults()),
             Action::Startup => {
                 if !std::env::current_exe()

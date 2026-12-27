@@ -238,61 +238,80 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
             );
             f.choices(
                 "Position",
-                &[true, false],
-                &["Left", "Right"],
-                o.left,
-                61.,
-                |left| change(Options { left, ..o }),
+                &[Some(true), Some(false), None],
+                &["Dock left", "Dock right", "Floating"],
+                o.floating.is_none().then_some(o.left),
+                76.,
+                |side| match side {
+                    Some(left) => change(Options {
+                        left,
+                        floating: None,
+                        ..o
+                    }),
+                    None => Action::Float,
+                },
             );
-            let count = anchor::monitor_count().max(1);
-            let y = f.row("Monitor");
-            let selected = if o.monitor > count { 1 } else { o.monitor };
-            let extra = (count - 1).min(4);
-            let x = WIDTH - 16. - 123. - (extra as f32 * 40.);
-            for (i, text, w, dx) in [(0, "All", 50., 0.), (1, "Primary", 69., 54.)] {
+            if o.floating.is_some() {
+                f.toggle(
+                    "Always on top",
+                    o.always_on_top,
+                    change(Options {
+                        always_on_top: !o.always_on_top,
+                        ..o
+                    }),
+                );
+                f.row("Drag to move. Drop on a taskbar to dock.");
+            } else {
+                let count = anchor::monitor_count().max(1);
+                let y = f.row("Monitor");
+                let selected = if o.monitor > count { 1 } else { o.monitor };
+                let extra = (count - 1).min(4);
+                let x = WIDTH - 16. - 123. - (extra as f32 * 40.);
+                for (i, text, w, dx) in [(0, "All", 50., 0.), (1, "Primary", 69., 54.)] {
+                    f.button(
+                        text,
+                        Rect::new(x + dx, y + 5., w, 24.),
+                        change(Options { monitor: i, ..o }),
+                        selected == i,
+                    );
+                }
+                for i in 0..extra {
+                    let n = 2 + i;
+                    f.button(
+                        &n.to_string(),
+                        Rect::new(x + 127. + 40. * i as f32, y + 5., 36., 24.),
+                        change(Options { monitor: n, ..o }),
+                        selected == n,
+                    );
+                }
+                let y = f.row("Edge offset");
                 f.button(
-                    text,
-                    Rect::new(x + dx, y + 5., w, 24.),
-                    change(Options { monitor: i, ..o }),
-                    selected == i,
+                    "−",
+                    Rect::new(222., y + 5., 32., 24.),
+                    change(Options {
+                        inset: (o.inset - 5).max(0),
+                        ..o
+                    }),
+                    false,
+                );
+                label(
+                    g,
+                    &format!("{} px", o.inset),
+                    &f.body,
+                    p.ink,
+                    Rect::new(254., y, 66., 34.),
+                    Align::Center,
+                );
+                f.button(
+                    "+",
+                    Rect::new(320., y + 5., 32., 24.),
+                    change(Options {
+                        inset: (o.inset + 5).min(100),
+                        ..o
+                    }),
+                    false,
                 );
             }
-            for i in 0..extra {
-                let n = 2 + i;
-                f.button(
-                    &n.to_string(),
-                    Rect::new(x + 127. + 40. * i as f32, y + 5., 36., 24.),
-                    change(Options { monitor: n, ..o }),
-                    selected == n,
-                );
-            }
-            let y = f.row("Edge offset");
-            f.button(
-                "−",
-                Rect::new(222., y + 5., 32., 24.),
-                change(Options {
-                    inset: (o.inset - 5).max(0),
-                    ..o
-                }),
-                false,
-            );
-            label(
-                g,
-                &format!("{} px", o.inset),
-                &f.body,
-                p.ink,
-                Rect::new(254., y, 66., 34.),
-                Align::Center,
-            );
-            f.button(
-                "+",
-                Rect::new(320., y + 5., 32., 24.),
-                change(Options {
-                    inset: (o.inset + 5).min(100),
-                    ..o
-                }),
-                false,
-            );
             f.toggle(
                 "Provider colors",
                 o.brand,
@@ -744,7 +763,11 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
         );
     }
     f.button(
-        "Exit taskbar widget",
+        if o.floating.is_some() {
+            "Exit widget"
+        } else {
+            "Exit taskbar widget"
+        },
         Rect::new(206., 430., 146., 26.),
         Action::Exit,
         false,
