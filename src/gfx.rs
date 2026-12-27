@@ -631,8 +631,9 @@ fn reduce_layer(source: &[u32], target: &mut [u32], width: usize) {
         .chunks_exact(4 * width)
         .zip(target.chunks_exact_mut(width))
     {
-        let (top, bottom) = rows.split_at(2 * width);
-        for ((a, b), pixel) in top.chunks_exact(2).zip(bottom.chunks_exact(2)).zip(dest) {
+        let (pairs, _) = rows.as_chunks::<2>();
+        let (top, bottom) = pairs.split_at(width);
+        for ((a, b), pixel) in top.iter().zip(bottom).zip(dest) {
             let average = |shift: u32| {
                 let pair = |c: u32| (c >> shift) & MASK;
                 let sum = pair(a[0]) + pair(a[1]) + pair(b[0]) + pair(b[1]);
