@@ -74,7 +74,47 @@ impl Form<'_> {
         } else {
             (p.control, p.ink, p.edge)
         };
-        panel(self.g, rect, bg, border, 3.);
+        if p.glass {
+            let fill = if selected {
+                [
+                    0xFFFF_FFFF,
+                    0xFFF4_F9FF,
+                    0xFFDA_E7F8,
+                    0xFFCE_DDF4,
+                    0xFFF0_F8FF,
+                ]
+            } else if hot {
+                [
+                    0xBC94_B7DE,
+                    0xB858_7496,
+                    0xB43F_5270,
+                    0xAF32_4364,
+                    0xB65A_7397,
+                ]
+            } else {
+                [
+                    0x789F_B9DA,
+                    0x7054_6681,
+                    0x6034_415C,
+                    0x6823_304A,
+                    0x694C_607D,
+                ]
+            };
+            self.g.gradient_panel(
+                rect,
+                9.,
+                fill,
+                [
+                    0xAEFF_FFFF,
+                    0x62E6_F5FF,
+                    0x2AD1_E7FF,
+                    0x54DB_EEFF,
+                    0x92FA_FFFF,
+                ],
+            );
+        } else {
+            panel(self.g, rect, bg, border, 3.);
+        }
         label(self.g, text, &self.bold, fg, rect, Align::Center);
         self.hits.push((action, rect));
     }
@@ -108,14 +148,17 @@ impl Form<'_> {
         );
         let r = Rect::new(cell.right() - 36., cell.y + cell.h / 2. - 9., 36., 18.);
         let fill = if on { self.pal.accent } else { self.pal.track };
-        self.g.fill_round_rect(fill, r, 3.);
+        let radius = if self.pal.glass { 9. } else { 3. };
+        self.g.fill_round_rect(fill, r, radius);
         if self.hot == Some(action) {
-            self.g.stroke_round_rect(self.pal.muted, r, 3.);
+            self.g.stroke_round_rect(self.pal.muted, r, radius);
+        } else if self.pal.glass {
+            self.g.stroke_round_rect(self.pal.edge, r, radius);
         }
         self.g.fill_round_rect(
             if on { 0xFFFF_FFFF } else { self.pal.muted },
             Rect::new(r.x + if on { 20.5 } else { 2.5 }, r.y + 2.5, 13., 13.),
-            2.,
+            if self.pal.glass { 6.5 } else { 2. },
         );
         self.hits.push((action, cell));
     }
@@ -161,15 +204,17 @@ impl Form<'_> {
 
 pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
     let font = |size, bold| Font::new(super::render::FONTS, size, bold);
+    // Keep small labels at their 100% size when the panel is scaled down.
+    let text_scale = app.panel_scale().min(1.);
     let (Some(body), Some(bold), Some(title)) = (
-        font(12., false),
+        font(12. / text_scale, false),
         Font::new(
             &[
                 "Segoe UI Variable Text Semibold",
                 "Segoe UI Semibold",
                 "Segoe UI",
             ],
-            11.5,
+            11.5 / text_scale,
             false,
         ),
         font(15., true),
@@ -237,7 +282,11 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
         let selected = t == tab
             || (editing && t == Tab::Resets)
             || (tab == Tab::UsageExpanded && t == Tab::Usage);
-        if selected {
+        if p.glass && (selected || app.hot == Some(action)) {
+            let body = r.inflate(-3.);
+            g.fill_round_rect(if selected { p.hover } else { p.control }, body, 12.);
+            g.stroke_round_rect(p.edge, body, 12.);
+        } else if selected {
             g.fill_rect(p.accent, Rect::new(x + 6., 77., width - 12., 2.));
         }
         label(
@@ -262,14 +311,23 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
     let claude = o.providers != Providers::Codex;
     match tab {
         Tab::Appearance => {
-            f.choices(
-                "Theme",
-                &[Theme::Auto, Theme::Dark, Theme::Light, Theme::Oled],
-                &["Auto", "Dark", "Light", "OLED"],
-                o.theme,
-                49.,
-                |theme| change(Options { theme, ..o }),
-            );
+            let y = f.row("Theme");
+            let mut x = 76.;
+            for (theme, name, width) in [
+                (Theme::Auto, "Auto", 45.),
+                (Theme::Dark, "Dark", 45.),
+                (Theme::Light, "Light", 45.),
+                (Theme::Oled, "OLED", 45.),
+                (Theme::LiquidGlass, "Liquid Glass", 80.),
+            ] {
+                f.button(
+                    name,
+                    Rect::new(x, y + 5., width, 24.),
+                    change(Options { theme, ..o }),
+                    o.theme == theme,
+                );
+                x += width + 4.;
+            }
             let y = f.row("Accent");
             for (i, c) in ACCENTS.iter().enumerate() {
                 let x = 202. + i as f32 * 28.;

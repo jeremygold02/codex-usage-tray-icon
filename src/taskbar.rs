@@ -7,6 +7,7 @@ mod banked;
 mod data;
 mod dialog;
 mod floating;
+mod glass;
 mod history;
 mod local;
 mod options;
@@ -114,6 +115,7 @@ struct Widget {
     layout: Vec<(Provider, Rect)>,
     hover: Option<Provider>,
     page: Option<Page>,
+    backdrop: Option<glass::Backdrop>,
     hot: Option<Action>,
     hits: render::Hits,
     options: Options,
@@ -205,6 +207,7 @@ unsafe fn run_windows(startup: update::Startup, floating: bool) -> Option<update
         layout: vec![],
         hover: None,
         page: None,
+        backdrop: None,
         hot: None,
         hits: vec![],
         options: Options::load(),
@@ -629,15 +632,21 @@ impl Widget {
         if GetWindowRect(self.active, &mut anchor) == 0 {
             return;
         }
-        let (window, width, height) = if let Some(page) = self.page {
-            (self.panel, render::WIDTH, render::height(self, page))
+        let (window, width, height, scale) = if let Some(page) = self.page {
+            (self.panel, render::WIDTH, render::height(self, page), scale)
         } else if let Some(p) = self.hover.filter(|_| self.options.tips) {
             if let Some((_, r)) = self.layout.iter().find(|(provider, _)| *provider == p) {
                 anchor.left += (r.x * bar.dock.scale()).round() as i32;
                 anchor.right = anchor.left + (r.w * bar.dock.scale()).round() as i32;
             }
-            (self.tip, render::TIP_WIDTH, render::tip_height(self, p))
+            (
+                self.tip,
+                render::TIP_WIDTH,
+                render::tip_height(self, p),
+                render::tip_scale(scale),
+            )
         } else {
+            self.backdrop = None;
             ShowWindow(self.tip, SW_HIDE);
             return;
         };
@@ -664,6 +673,11 @@ impl Widget {
             .min(work.right - width - margin)
             .max(work.left + margin);
         let y = floating::popup_y(anchor, work, height, margin);
+        if self.options.theme == options::Theme::LiquidGlass {
+            glass::Backdrop::prepare(&mut self.backdrop, window, [x, y, width, height], scale);
+        } else {
+            self.backdrop = None;
+        }
         SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
 
         let mut hits = vec![];
@@ -699,6 +713,7 @@ impl Widget {
 
     unsafe fn dismiss(&mut self) {
         self.page = None;
+        self.backdrop = None;
         self.update_spinner();
         self.expanded = None;
         self.hot = None;

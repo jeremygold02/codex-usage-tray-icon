@@ -1,5 +1,6 @@
 //! BatTray-style tiles and details. The layered surface handles DPI scaling.
 use super::data::{Feed, Provider, Reading};
+use super::glass;
 use super::options::{Background, Options, Style, Theme, ACCENTS};
 use super::{dialog, Widget};
 use crate::controls::mix as blend;
@@ -59,11 +60,27 @@ pub struct Palette {
     pub control: u32,
     pub accent: u32,
     pub light: bool,
+    pub glass: bool,
 }
 impl Palette {
     pub fn new(opts: Options, dark: bool) -> Self {
         let accent = ACCENTS[opts.accent];
         match opts.theme {
+            Theme::LiquidGlass => Self {
+                // Keep text and solid swatches opaque. Only the material
+                // behind them is composited with the desktop.
+                paper: 0xFF0C_1422,
+                edge: 0x55D9_EBFF,
+                line: 0x26E1_EEFF,
+                ink: 0xFFFF_FFFF,
+                muted: 0xFFEB_F3FF,
+                track: 0x8072_849D,
+                hover: 0xC048_5C78,
+                control: 0x6811_1B2F,
+                accent,
+                light: false,
+                glass: true,
+            },
             Theme::Light | Theme::Auto if opts.theme == Theme::Light || !dark => Self {
                 paper: 0xFFF9_F9FA,
                 edge: 0xFFC2_C4CC,
@@ -75,6 +92,7 @@ impl Palette {
                 control: 0xFFEF_EFF2,
                 accent,
                 light: true,
+                glass: false,
             },
             _ => Self {
                 paper: if opts.theme == Theme::Oled {
@@ -91,6 +109,7 @@ impl Palette {
                 control: 0xFF19_191D,
                 accent,
                 light: false,
+                glass: false,
             },
         }
     }
@@ -98,6 +117,16 @@ impl Palette {
     fn color(self, p: Provider, r: &Reading, opts: Options) -> u32 {
         if r.stale {
             return self.muted;
+        }
+        if self.glass {
+            return if !opts.brand {
+                blend(self.accent, self.ink, 0.72)
+            } else {
+                match p {
+                    Provider::Codex => 0xFF81_E1FF,
+                    Provider::Claude => 0xFFFF_BD9D,
+                }
+            };
         }
         if !opts.brand {
             return self.accent;
@@ -116,6 +145,47 @@ impl Palette {
             Provider::Codex => 0xffff_ffff,
             Provider::Claude => accent,
         }
+    }
+
+    fn surface(self, g: &Graphics, rect: Rect, backdrop: Option<&glass::Backdrop>) {
+        if !self.glass {
+            let radius = if rect.w == TIP_WIDTH { 4. } else { 8. };
+            panel(g, rect, self.paper, self.edge, radius);
+            return;
+        }
+        let radius = glass::radius(rect.w);
+        let tint = blend(0xFF0D_1625, self.accent, 0.10) & 0x00FF_FFFF;
+        let fill = if backdrop.is_some_and(|b| b.paint(g, rect, radius)) {
+            [
+                0x3069_87AB,
+                0x2400_0000 | tint,
+                0x150B_1226,
+                0x1C00_0000 | tint,
+                0x345B_7D9C,
+            ]
+        } else {
+            // Preserve contrast if Windows cannot supply a backdrop.
+            [
+                0xDD30_3F55,
+                0xE400_0000 | tint,
+                0xE90D_1423,
+                0xE414_1D30,
+                0xDB00_0000 | tint,
+            ]
+        };
+        g.gradient_panel(
+            rect,
+            radius,
+            fill,
+            [
+                0xDEFF_FFFF,
+                0x75E0_EFFF,
+                0x38AC_C7E3,
+                0x91C9_E5FF,
+                0xD9FF_FFFF,
+            ],
+        );
+        g.stroke_round_rect(0x26FF_FFFF, rect.inflate(-1.), radius - 1.);
     }
 }
 
@@ -242,10 +312,15 @@ pub fn layout(feed: &Feed, opts: Options) -> Vec<(Provider, Rect)> {
 pub fn tiles(g: &Graphics, app: &Widget, hover: Option<Provider>) {
     let opts = app.options;
     let mut pal = app.palette();
-    if opts.background == Background::Black {
+    // Tile opacity is controlled independently by the Background setting.
+    if opts.background == Background::Black || pal.glass {
         pal = Palette::new(
             Options {
-                theme: Theme::Oled,
+                theme: if opts.background == Background::Black {
+                    Theme::Oled
+                } else {
+                    Theme::Dark
+                },
                 ..opts
             },
             true,
@@ -373,8 +448,8 @@ fn account(app: &Widget, p: Provider) -> Option<&str> {
     app.options.emails.then(|| app.accounts.email(p)).flatten()
 }
 
-fn email_line(g: &Graphics, email: &str, r: Rect, ink: u32, scale: f32) {
-    for size in [11.5_f32.max(12.5 / scale), 11., 10., 9., 8.5] {
+fn email_line(g: &Graphics, email: &str, r: Rect, ink: u32, preferred: f32) {
+    for size in [preferred, 11., 10., 9., 8.5] {
         if let Some(font) = Font::new(FONTS, size, false) {
             if g.measure(email, &font).0 <= r.w || size == 8.5 {
                 label(g, email, &font, ink, r, Align::Near);
@@ -422,17 +497,31 @@ fn estimate(app: &Widget, p: Provider) -> &str {
         .unwrap_or("")
 }
 
+/// A hover card can be smaller than a menu with clickable controls.
+/// Only shrink on a secondary display already adjusted for less work space.
+pub fn tip_scale(panel_scale: f32) -> f32 {
+    if panel_scale < 1. {
+        panel_scale * 8. / 9.
+    } else {
+        panel_scale
+    }
+}
+
 pub fn tip_height(app: &Widget, p: Provider) -> f32 {
     60. + if account(app, p).is_some() { 17. } else { 0. }
         + if estimate(app, p).is_empty() { 0. } else { 17. }
 }
 
 pub fn tip(g: &Graphics, app: &Widget, p: Provider) {
-    let scale = app.panel_scale();
-    let Some(bold) = Font::new(FONTS, 12.5_f32.max(14. / scale), true) else {
+    let scale = tip_scale(app.panel_scale());
+    let compact = scale < 1.;
+    let title_px = if compact { 13. } else { 14. };
+    let body_px = if compact { 11.75 } else { 13. };
+    let email_px = if compact { body_px } else { 12.5 };
+    let Some(bold) = Font::new(FONTS, 12.5_f32.max(title_px / scale), true) else {
         return;
     };
-    let Some(small) = Font::new(FONTS, 11.7_f32.max(13. / scale), false) else {
+    let Some(small) = Font::new(FONTS, 11.7_f32.max(body_px / scale), false) else {
         return;
     };
     let pal = app.palette();
@@ -440,7 +529,7 @@ pub fn tip(g: &Graphics, app: &Widget, p: Provider) {
     let color = pal.color(p, r, app.options);
     let (percent, mut text) = value(r, p, app.options, false);
     let h = tip_height(app, p);
-    panel(g, Rect::new(0., 0., TIP_WIDTH, h), pal.paper, pal.edge, 4.);
+    pal.surface(g, Rect::new(0., 0., TIP_WIDTH, h), app.backdrop.as_ref());
     g.fill_rect(color, Rect::new(6., 8., 1.6, h - 16.));
     let title = if r.stale && r.usage.is_some() {
         format!("{} · Last known", p.name())
@@ -469,7 +558,7 @@ pub fn tip(g: &Graphics, app: &Widget, p: Provider) {
     let row = |y| Rect::new(15., y, TIP_WIDTH - 28., 17.);
     let mut y = 24.;
     if let Some(email) = account(app, p) {
-        email_line(g, email, row(y), pal.muted, scale);
+        email_line(g, email, row(y), pal.muted, 11.5_f32.max(email_px / scale));
         y += 17.;
     }
     label(
@@ -789,7 +878,7 @@ fn usage(g: &Graphics, app: &Widget, title: &Font, small: &Font, hits: &mut Hits
                 email,
                 Rect::new(16., y, WIDTH - 32., 17.),
                 pal.muted,
-                app.panel_scale(),
+                11.5_f32.max(12.5 / app.panel_scale()),
             );
             y += 17.;
         }
@@ -885,12 +974,10 @@ pub fn flyout(g: &Graphics, app: &Widget, page: Page) -> Hits {
         return hits;
     };
     let pal = app.palette();
-    panel(
+    pal.surface(
         g,
         Rect::new(0., 0., WIDTH, height(app, page)),
-        pal.paper,
-        pal.edge,
-        8.,
+        app.backdrop.as_ref(),
     );
     g.fill_rect(pal.edge, Rect::new(1., 45., WIDTH - 2., 0.85));
     if let Page::Settings(tab) = page {
@@ -912,7 +999,12 @@ pub fn flyout(g: &Graphics, app: &Widget, page: Page) -> Hits {
         };
         let ink = blend(pal.muted, pal.ink, hover);
         if hover > 0. {
-            g.fill_round_rect(blend(pal.paper, pal.hover, hover), r, 3.);
+            let (base, radius) = if pal.glass {
+                (pal.hover & 0x00FF_FFFF, 14.)
+            } else {
+                (pal.paper, 3.)
+            };
+            g.fill_round_rect(blend(base, pal.hover, hover), r, radius);
         }
         let (cx, cy) = (x + 14., r.y + 14.);
         if action == Action::Refresh {
@@ -934,6 +1026,86 @@ mod tests {
     use crate::model::{LimitWindow, Usage, FIVE_HOUR_MINUTES, WEEKLY_MINUTES};
     use crate::settings::IconMetric;
     use crate::taskbar::data::Providers;
+
+    #[test]
+    fn compact_hover_cards_preserve_primary_size_and_fit_long_estimates() {
+        use crate::gfx::{tests::Canvas, GdiPlus};
+        let _gdi = GdiPlus::start().unwrap();
+        let canvas = Canvas::new(250, 78);
+        let scale = tip_scale(90. / 96.);
+        assert_eq!((TIP_WIDTH * scale).round(), 250.);
+        assert_eq!((94. * scale).round(), 78.);
+        assert_eq!(tip_scale(1.), 1.);
+        assert_eq!((TIP_WIDTH * tip_scale(1.25)).round(), 375.);
+        let font = Font::new(FONTS, 11.75 / scale, false).unwrap();
+        assert!(
+            canvas
+                .graphics()
+                .measure("Estimated: 2027-01-02, 11:59 PM (5d 17h)", &font)
+                .0
+                <= TIP_WIDTH - 28.
+        );
+    }
+
+    #[test]
+    fn liquid_glass_keeps_text_legible_on_bright_desktops() {
+        use crate::gfx::{tests::Canvas, GdiPlus};
+        use crate::settings_view::contrast_ratio;
+
+        let _gdi = GdiPlus::start().unwrap();
+        let canvas = Canvas::new(WIDTH as i32, SETTINGS_HEIGHT as i32);
+        let rect = Rect::new(0., 0., WIDTH, SETTINGS_HEIGHT);
+        let white = glass::Backdrop::solid(0xffffff);
+        for accent in 0..ACCENTS.len() {
+            let opts = Options {
+                theme: Theme::LiquidGlass,
+                accent,
+                ..Options::defaults()
+            };
+            let pal = Palette::new(opts, false);
+            let reading = Reading::default();
+            let colors = [
+                pal.ink,
+                pal.muted,
+                pal.color(Provider::Codex, &reading, opts),
+                pal.color(Provider::Claude, &reading, opts),
+                pal.color(
+                    Provider::Codex,
+                    &reading,
+                    Options {
+                        brand: false,
+                        ..opts
+                    },
+                ),
+            ];
+            for backdrop in [Some(&white), None] {
+                {
+                    let g = canvas.graphics();
+                    g.clear(0xffffffff);
+                    pal.surface(&g, rect, backdrop);
+                }
+                for y in 14..SETTINGS_HEIGHT as i32 - 14 {
+                    let background = canvas.pixel(184, y);
+                    for ink in colors {
+                        assert_eq!(ink >> 24, 255);
+                        let ratio = contrast_ratio(ink, background);
+                        assert!(ratio >= 4.5, "{ink:x} on {background:x} at {y}: {ratio}");
+                    }
+                }
+            }
+        }
+        canvas.graphics().clear(0);
+        Palette::new(
+            Options {
+                theme: Theme::LiquidGlass,
+                ..Options::defaults()
+            },
+            true,
+        )
+        .surface(&canvas.graphics(), rect, Some(&white));
+        assert_eq!(canvas.pixel(0, 0) >> 24, 0);
+        assert!((1..255).contains(&(canvas.pixel(184, 230) >> 24)));
+    }
 
     #[test]
     fn five_hour_exhaustion_shows_credits_even_with_weekly_allowance_left() {

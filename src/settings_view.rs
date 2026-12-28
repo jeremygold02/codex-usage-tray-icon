@@ -1962,7 +1962,7 @@ fn forecast_note() -> Node<'static, Id> {
 }
 
 /// The WCAG contrast ratio of two colors, from 1 (none) to 21.
-fn contrast_ratio(first: u32, second: u32) -> f64 {
+pub(crate) fn contrast_ratio(first: u32, second: u32) -> f64 {
     let (first, second) = (relative_luminance(first), relative_luminance(second));
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }

@@ -51,12 +51,14 @@ Already running the Rust tray app? Its [built-in updater](#updates) can install 
 | :---: | :---: | :---: | :---: |
 | <img src="docs/images/tiles-full.png" width="146" alt="Full tiles with segmented bars"> | <img src="docs/images/tiles-compact.png" width="126" alt="Compact tiles with narrower bars"> | <img src="docs/images/tiles-text.png" width="132" alt="Provider icons and percentages only"> | <img src="docs/images/tiles-ring.png" width="164" alt="Progress rings around provider icons"> |
 
-| Docked on the primary monitor | Floating with Always on top |
+| Liquid Glass on the primary monitor | Light with Floating and Always on top |
 | :---: | :---: |
-| <img src="docs/images/settings-appearance.png" width="340" alt="Dark Appearance settings with Dock right, monitor selection and edge offset"> | <img src="docs/images/settings-floating.png" width="340" alt="Light Appearance settings with Ring, Floating and Always on top selected"> |
+| <img src="docs/images/settings-appearance.png" width="340" alt="Liquid Glass Appearance settings with Dock right, monitor selection and edge offset"> | <img src="docs/images/settings-floating.png" width="340" alt="Light Appearance settings with Ring, Floating and Always on top selected"> |
 
-- **Theme and background** let you follow Windows with **Auto**, or choose **Dark**, **Light** or **OLED**. Set the tiles to **Clear** for transparency, **Tint**, **Solid** or **Black**. Pick an accent and choose whether to keep each provider’s own color.
-- **Scale** offers **Small**, **Normal** and **Large**. The widget follows each monitor’s DPI. Panels also shrink slightly on narrower secondary displays.
+- **Theme** follows Windows with **Auto**, or you can choose **Dark**, **Light**, **OLED** or **Liquid Glass**.
+- **Liquid Glass** bends the background around the edges of the usage panel, settings and hover details. Labels stay sharp. When a panel opens, moves or changes size, the widget reads a reduced image of just the area behind it. The effect stays still until the panel changes bounds or reopens. The widget keeps it in memory only, discards it on close and never saves or sends it. If Windows cannot provide the background, the panel uses a dark tint.
+- **Background** controls the tiles independently. Choose **Clear** for transparency, **Tint**, **Solid** or **Black**. Pick an accent and choose whether to keep each provider’s own color.
+- **Scale** offers **Small**, **Normal** and **Large**. The widget follows each monitor’s DPI. On narrower secondary displays, hover details use a more compact layout while Settings keeps its labels and controls easy to read.
 - **Hover details**, **Show reset times** and **Show last update** are independent switches at the bottom of **Appearance**.
 - **Dock left** and **Dock right** let you pick one monitor or **All** and adjust the edge offset. On the right, the widget shares space with BatTray through the [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol). By default, usage sits between BatTray and the notification area. If BatTray closes, the tiles move into the free space. A custom widget order takes precedence.
 - **Floating** gives you one movable widget and remembers where you leave it. **Always on top** starts enabled. If you had selected **All**, docking again restores the copies on each taskbar.

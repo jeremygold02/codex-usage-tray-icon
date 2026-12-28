@@ -179,8 +179,9 @@ fn font_family(name: &str) -> Option<*mut GpFontFamily> {
     (status == STATUS_OK && !family.is_null()).then_some(family)
 }
 
-/// A drawing surface. Coordinates are device pixels with pixel edges on integers.
-pub struct Graphics(*mut GpGraphics);
+/// The optional scale aligns small layered text to the final monitor pixels,
+/// independently of the higher resolution used for drawing shapes.
+pub struct Graphics(*mut GpGraphics, Option<f32>);
 
 impl Graphics {
     pub fn from_hdc(hdc: HDC) -> Option<Self> {
@@ -200,7 +201,7 @@ impl Graphics {
             GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
             GdipSetTextRenderingHint(graphics, TextRenderingHintClearTypeGridFit);
         }
-        Some(Self(graphics))
+        Some(Self(graphics, None))
     }
 
     pub fn clear(&self, color: u32) {
@@ -230,6 +231,86 @@ impl Graphics {
             }
         });
         // SAFETY: the path was created above and is not used again.
+        unsafe {
+            GdipDeletePath(path);
+        }
+    }
+
+    /// Stretch an ARGB backdrop across a rounded surface at the layer origin.
+    pub fn backdrop(&self, rect: Rect, radius: f32, width: usize, pixels: &[u32]) -> bool {
+        use windows_sys::Win32::Graphics::GdiPlus::{
+            GdipCreateTexture, GdipScaleTextureTransform, MatrixOrderAppend, WrapModeTileFlipXY,
+        };
+        if width == 0 || pixels.is_empty() || !pixels.len().is_multiple_of(width) {
+            return false;
+        }
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(pixels.len() / width)) else {
+            return false;
+        };
+        let Some(stride) = w.checked_mul(4) else {
+            return false;
+        };
+        let Some(path) = round_rect_path(rect.inflate(-0.5), radius - 0.5) else {
+            return false;
+        };
+        let mut bitmap = null_mut();
+        let mut texture = null_mut();
+        // SAFETY: The bitmap borrows a complete row-major ARGB slice. The
+        // texture and its image are released in order before that borrow ends.
+        unsafe {
+            let painted = GdipCreateBitmapFromScan0(
+                w,
+                h,
+                stride,
+                PIXEL_FORMAT_32BPP_ARGB,
+                pixels.as_ptr().cast(),
+                &mut bitmap,
+            ) == STATUS_OK
+                && GdipCreateTexture(bitmap.cast(), WrapModeTileFlipXY, &mut texture) == STATUS_OK
+                && GdipScaleTextureTransform(
+                    texture,
+                    rect.w / w as f32,
+                    rect.h / h as f32,
+                    MatrixOrderAppend,
+                ) == STATUS_OK
+                && GdipFillPath(self.0, texture.cast(), path) == STATUS_OK;
+            if !texture.is_null() {
+                GdipDeleteBrush(texture.cast());
+            }
+            if !bitmap.is_null() {
+                GdipDisposeImage(bitmap.cast());
+            }
+            GdipDeletePath(path);
+            painted
+        }
+    }
+
+    /// A translucent surface with a vertical sheen and a diagonal rim.
+    /// The caller draws text separately at full opacity.
+    pub fn gradient_panel(&self, rect: Rect, radius: f32, fill: [u32; 5], rim: [u32; 5]) {
+        use windows_sys::Win32::Graphics::GdiPlus::{
+            GdipCreatePen2, LinearGradientModeForwardDiagonal, LinearGradientModeVertical,
+        };
+        let Some(path) = round_rect_path(rect.inflate(-0.5), radius - 0.5) else {
+            return;
+        };
+        with_gradient(rect, LinearGradientModeVertical, fill, |brush| {
+            // SAFETY: Both resources live until the drawing call returns.
+            unsafe {
+                GdipFillPath(self.0, brush, path);
+            }
+        });
+        with_gradient(rect, LinearGradientModeForwardDiagonal, rim, |brush| {
+            // SAFETY: The pen is released before its brush and the shared path.
+            unsafe {
+                let mut pen = null_mut();
+                if GdipCreatePen2(brush, 1., UnitWorld, &mut pen) == STATUS_OK {
+                    GdipDrawPath(self.0, pen, path);
+                    GdipDeletePen(pen);
+                }
+            }
+        });
+        // SAFETY: The uniquely owned path is no longer in use.
         unsafe {
             GdipDeletePath(path);
         }
@@ -484,7 +565,15 @@ impl Graphics {
         wrap: bool,
     ) {
         let text = wide(text);
-        let layout = rect.to_gdip();
+        let mut layout = rect.to_gdip();
+        if let Some(scale) = self.1 {
+            let snap = |value: f32| (value * scale).round() / scale;
+            layout.X = snap(layout.X);
+            if matches!(vertical, Align::Center) {
+                let half = rect.h / 2.;
+                layout.Y = snap(rect.y + half) - half;
+            }
+        }
         with_string_format(horizontal, vertical, wrap, |format| {
             with_brush(color, |brush| {
                 // SAFETY: all pointers are valid for the call; -1 reads to the terminator.
@@ -535,6 +624,43 @@ impl Drop for Graphics {
         unsafe {
             GdipDeleteGraphics(self.0);
         }
+    }
+}
+
+fn with_gradient(
+    rect: Rect,
+    direction: windows_sys::Win32::Graphics::GdiPlus::LinearGradientMode,
+    colors: [u32; 5],
+    draw: impl FnOnce(*mut GpBrush),
+) {
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        GdipCreateLineBrushFromRect, GdipSetLinePresetBlend, WrapModeTileFlipXY,
+    };
+    let stops = [0., 0.12, 0.5, 0.88, 1.];
+    let mut brush = null_mut();
+    // SAFETY: The two five-element arrays stay valid while GDI+ copies them.
+    // The callback borrows the brush only for the duration of this call.
+    unsafe {
+        if GdipCreateLineBrushFromRect(
+            &rect.to_gdip(),
+            colors[0],
+            colors[4],
+            direction,
+            WrapModeTileFlipXY,
+            &mut brush,
+        ) != STATUS_OK
+            || brush.is_null()
+        {
+            return with_brush(colors[2], draw);
+        }
+        let status =
+            GdipSetLinePresetBlend(brush, colors.as_ptr(), stops.as_ptr(), stops.len() as i32);
+        if status == STATUS_OK {
+            draw(brush.cast());
+        } else {
+            with_brush(colors[2], draw);
+        }
+        GdipDeleteBrush(brush.cast());
     }
 }
 
@@ -659,7 +785,8 @@ pub fn paint_layer(
         AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::Graphics::GdiPlus::{
-        GdipScaleWorldTransform, MatrixOrderAppend, TextRenderingHintAntiAlias,
+        GdipScaleWorldTransform, GdipSetTextContrast, MatrixOrderAppend,
+        TextRenderingHintAntiAlias, TextRenderingHintAntiAliasGridFit,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
@@ -708,9 +835,15 @@ pub fn paint_layer(
         {
             let mut graphics = null_mut();
             let status = GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics);
-            if let Some(g) = Graphics::configured(status, graphics) {
+            if let Some(mut g) = Graphics::configured(status, graphics) {
                 // Grayscale antialiasing works on both opaque and clear tiles.
-                GdipSetTextRenderingHint(g.0, TextRenderingHintAntiAlias);
+                if scale <= 1. {
+                    g.1 = Some(scale);
+                    GdipSetTextRenderingHint(g.0, TextRenderingHintAntiAliasGridFit);
+                    GdipSetTextContrast(g.0, 0);
+                } else {
+                    GdipSetTextRenderingHint(g.0, TextRenderingHintAntiAlias);
+                }
                 let scaled = scale * factor as f32;
                 GdipScaleWorldTransform(g.0, scaled, scaled, MatrixOrderAppend);
                 paint(&g);

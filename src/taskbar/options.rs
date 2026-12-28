@@ -16,6 +16,7 @@ pub enum Theme {
     Dark,
     Light,
     Oled,
+    LiquidGlass,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Background {
@@ -276,7 +277,13 @@ impl Options {
             credits: v["creditsAtZero"].as_bool().unwrap_or(true),
             theme: named(
                 &v["theme"],
-                &[Theme::Dark, Theme::Auto, Theme::Light, Theme::Oled],
+                &[
+                    Theme::Dark,
+                    Theme::Auto,
+                    Theme::Light,
+                    Theme::Oled,
+                    Theme::LiquidGlass,
+                ],
             ),
             background: named(
                 &v["background"],
@@ -446,6 +453,26 @@ mod tests {
             Options::decode(&json!({"low":10,"critical":15}), IconMetric::Auto).critical,
             5
         );
+    }
+
+    #[test]
+    fn liquid_glass_round_trips_independently_of_tile_background() {
+        for background in [
+            Background::Clear,
+            Background::Tint,
+            Background::Solid,
+            Background::Black,
+        ] {
+            let options = Options {
+                theme: Theme::LiquidGlass,
+                background,
+                ..Options::defaults()
+            };
+            let saved = options.encode();
+            assert_eq!(saved["theme"], "LiquidGlass");
+            assert_eq!(Options::decode(&saved, IconMetric::Auto), options);
+        }
+        assert_eq!(Options::defaults().theme, Theme::Dark);
     }
 
     #[test]
