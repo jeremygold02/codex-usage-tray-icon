@@ -448,6 +448,22 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
                 }),
             );
             f.toggle(
+                "New Codex banked reset",
+                o.banked_alert,
+                change(Options {
+                    banked_alert: !o.banked_alert,
+                    ..o
+                }),
+            );
+            f.toggle(
+                "Codex credits added",
+                o.credit_alert,
+                change(Options {
+                    credit_alert: !o.credit_alert,
+                    ..o
+                }),
+            );
+            f.toggle(
                 "Quiet in fullscreen and presentations",
                 o.quiet,
                 change(Options {
@@ -478,7 +494,6 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
                 Action::Preview,
                 false,
             );
-            f.text("Warnings use the percentage remaining. Crossing both thresholds at once sends only the critical alert.", f.y+8.);
         }
         Tab::Resets => {
             let current = app.feed.banked.latest();

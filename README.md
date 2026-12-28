@@ -70,13 +70,19 @@ If a custom shell covers the tiles even though Windows reports them as visible, 
 
 | Usage | Alerts |
 | :---: | :---: |
-| <img src="docs/images/settings-usage.png" width="340" alt="Provider selection, limit choices, credits, account privacy and forecast settings"> | <img src="docs/images/settings-alerts.png" width="340" alt="Separate low and critical warnings, quiet mode, sounds and a test notification"> |
+| <img src="docs/images/settings-usage.png" width="340" alt="Provider selection, limit choices, credits, account privacy and forecast settings"> | <img src="docs/images/settings-alerts.png" width="340" alt="Low and critical warnings, allowance recovery, new banked resets, credit increases and sound settings"> |
 
 **Choose what stays visible.** Show one provider, choose which comes first when showing both, or use **Active** for a single tile that follows observed usage. Active remembers your last provider through idle periods and restarts. It switches when it sees new consumption or when that provider runs out and the other still has capacity. A positive or unlimited Codex credit balance counts as available.
 
 **Choose a limit per provider.** **Auto** shows the smaller remaining percentage and prefers weekly on a tie. **Weekly** and **5-hour** pin a window when available. Turn on **Show account emails in details** to identify each account in the tooltip and panel. Emails stay off the tiles.
 
-**Set two Windows notifications.** Low and critical warnings start at **20%** and **5% remaining**. You can change or disable either. Crossing both thresholds in one reading sends only the critical alert. **Limit reached** and **Allowance restored** are separate options.
+**Choose when Windows notifies you.** Low and critical warnings start at **20%** and **5% remaining**. You can change or disable either. Crossing both thresholds in one reading sends only the critical alert. **Limit reached** is a separate option.
+
+**Settings → Alerts** also has three independent switches for increases.
+
+- **Allowance restored** reports increases in either the weekly or five-hour allowance, even when the tile shows the other limit. A return to 100% counts as a reset, including 99% to 100%. Using a banked reset and getting the allowance back produces one notification.
+- **New Codex banked reset** reports new resets available to use. Auto-use and expiry reminders can stay off.
+- **Codex credits added** shows the amount added and the new balance, even if the tile shows a percentage. The first reported balance sets the baseline.
 
 **Choose a sound.** Select **BatTray**, **Notify** or **Message**. **Test alert with sound** previews your choice even if regular alerts are silent. Quiet mode suppresses alerts during fullscreen apps and presentations.
 
@@ -147,7 +153,7 @@ The widget checks for local changes about every two seconds. A complete, fresh r
 
 | Provider | Local readings | Online fallback |
 | --- | --- | --- |
-| Codex | Recent account quota events in session JSONL files under `CODEX_HOME`, normally `%USERPROFILE%\.codex`. Live events must be at most three minutes old. | The local `codex app-server` checks the account at the interval set in **System**. Banked resets need separate checks at startup, every five minutes when reminders or auto-use are enabled, and at deadlines. |
+| Codex | Recent account quota events in session JSONL files under `CODEX_HOME`, normally `%USERPROFILE%\.codex`. Live events must be at most three minutes old. | The local `codex app-server` checks the account at the interval set in **System**. Banked reset alerts, expiry reminders and auto-use request an account check every five minutes. Reminders and auto-use also check at startup and at expiry deadlines. |
 | Claude | An optional [Claude Code status line](https://code.claude.com/docs/en/statusline) captures the five-hour and weekly limits after responses. | The widget checks the signed-in Claude Code account every five minutes when needed. Usage from Claude Desktop on the same account is included. A Desktop login alone does not provide CLI credentials. |
 
 The app uses provider-reported quotas and balances. It never converts token counts into percentages or credits and never sends a prompt to measure usage.

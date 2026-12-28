@@ -35,7 +35,7 @@ const BUSY_RETRY_SECONDS: i64 = 5;
 const REMINDER_RETRY_SECONDS: i64 = 300;
 /// A redemption returns the limits to 100%, which is then not worth a
 /// notification of its own.
-const REDEMPTION_QUIET_SECONDS: i64 = 30 * 60;
+pub(crate) const REDEMPTION_QUIET_SECONDS: i64 = 30 * 60;
 const MIN_TIMER_MILLISECONDS: i64 = 1_000;
 /// The longest delay a Windows timer accepts.
 const MAX_TIMER_MILLISECONDS: i64 = i32::MAX as i64;
@@ -269,15 +269,16 @@ impl ResetEngine {
         let limit_resets = self
             .suppression
             .filter(self.limit_resets.observe(usage), now);
-        let (mut banked, banked_added) = self.refresh_banked(usage, settings, now, new_key);
+        let (mut banked, grant) = self.refresh_banked(usage, settings, now, new_key);
         let threshold_alert = self.observe_thresholds(usage, settings);
-        if threshold_alert.is_none() && manual && !limit_resets.any() && banked_added == 0 {
+        if threshold_alert.is_none() && manual && !limit_resets.any() && grant.is_none() {
             // With no other news, a manual refresh is answered with the readings.
             let summary = Notification::info("Codex Usage", usage_summary(usage));
             notices.push(summary);
         }
         notices.extend(threshold_alert);
         notices.extend(limit_reset_notification(limit_resets));
+        notices.extend(grant);
         notices.append(&mut banked.notifications);
         banked.notifications = notices;
         banked
@@ -285,22 +286,21 @@ impl ResetEngine {
 
     /// Only a direct account response contains redemption IDs and expiry
     /// times. The taskbar handles percentage alerts separately on local data.
+    /// Return the grant separately so it can be muted without losing reminders
+    /// or the result of an automatic redemption.
     pub fn refresh_banked(
         &mut self,
         usage: &Usage,
         settings: &ResetSettings,
         now: i64,
         new_key: &mut dyn FnMut() -> Option<String>,
-    ) -> (Step, usize) {
+    ) -> (Step, Option<Notification>) {
         let mut step = Step {
             save_banked_resets: true,
             ..Step::default()
         };
         let banked_added = self.banked.observe(usage);
-        step.notifications.extend(banked_notification(
-            banked_added,
-            self.banked.available_count(),
-        ));
+        let grant = banked_notification(banked_added, self.banked.available_count());
 
         if settings.reset_expiry_reminders {
             let observation = self
@@ -314,7 +314,7 @@ impl ResetEngine {
 
         let attempt = &settings.auto_redeem_attempt;
         self.evaluate_redemption(Some(usage), settings, attempt, now, new_key, &mut step);
-        (step, banked_added)
+        (step, grant)
     }
 
     /// Handles a failed refresh. `message` is the failure as shown to the

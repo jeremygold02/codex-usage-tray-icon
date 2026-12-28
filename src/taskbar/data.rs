@@ -87,7 +87,8 @@ impl Reading {
                 usage.weekly.is_some()
                     && match provider {
                         Provider::Codex => {
-                            (usage.credits.is_some() || !(options.credits || options.history))
+                            (usage.credits.is_some()
+                                || !(options.credits || options.history || options.credit_alert))
                                 && (options.codex != IconMetric::FiveHour
                                     || usage.five_hour.is_some())
                         }
@@ -495,9 +496,12 @@ impl Feed {
         }
         let now = now_unix();
         self.banked.configure(options, now);
+        let redeeming = self.banked.running();
         if let Some(delay) = self.banked.poll(now) {
             self.codex_retry_at = now.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX));
         }
+        // Deliver a completed redemption even when the next poll is delayed.
+        changed |= redeeming && !self.banked.running();
         let mut checked = false;
         match self.local_rx.try_recv() {
             Ok(readings) => {
@@ -657,6 +661,21 @@ mod tests {
         assert!(feed.accept(Provider::Codex, sample(100, 100.), true, false, 100));
         assert!(feed.online_due(Provider::Codex, opts, 100, true));
         assert!(feed.codex.usage.as_ref().unwrap().credits.is_none());
+        let alerts_only = Options {
+            credits: false,
+            history: false,
+            ..opts
+        };
+        assert!(feed.online_due(Provider::Codex, alerts_only, 100, true));
+        assert!(!feed.online_due(
+            Provider::Codex,
+            Options {
+                credit_alert: false,
+                ..alerts_only
+            },
+            100,
+            true
+        ));
         let mut full = sample(100, 100.);
         full.credits = Some(Credits::Balance(45.));
         assert!(feed.accept(Provider::Codex, full, false, false, 100));

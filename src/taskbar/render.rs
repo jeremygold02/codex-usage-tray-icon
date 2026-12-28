@@ -710,13 +710,14 @@ fn usage(g: &Graphics, app: &Widget, title: &Font, small: &Font, hits: &mut Hits
         if r.stale && r.usage.is_some() {
             name.push_str(" · Last known");
         }
-        symbol(g, p, 16., y + 12., 19., pal.symbol_color(p, color));
+        // The icon belongs to the title line. Details share the bar's margin.
+        symbol(g, p, 16., y + 11., 14., pal.symbol_color(p, color));
         label(
             g,
             &name,
             title,
             pal.ink,
-            Rect::new(44., y + 7., 174., 22.),
+            Rect::new(36., y + 7., 174., 22.),
             Align::Near,
         );
         let chart = Rect::new(322., y + 6., 30., 28.);
@@ -734,15 +735,14 @@ fn usage(g: &Graphics, app: &Widget, title: &Font, small: &Font, hits: &mut Hits
                 2.4,
             );
         }
-        label(
-            g,
-            &text,
-            &large,
-            color,
-            Rect::new(210., y + 5., 104., 27.),
-            Align::Far,
-        );
-        let row = |y| Rect::new(16., y, 336., 18.);
+        let amount = Rect::new(210., y + 5., 104., 27.);
+        let showing_credits = credits(r, opts).is_some();
+        if showing_credits {
+            let left = amount.right() - g.measure(&text, &large).0.min(amount.w);
+            coins(g, left - 16., y + 13.5, color);
+        }
+        label(g, &text, &large, color, amount, Align::Far);
+        let row = |y| Rect::new(16., y, WIDTH - 32., 18.);
         let can_expand = daily_available(app, p);
         let expanded = can_expand && app.expanded == Some(p);
         let footer = end - if expanded { DAILY_HEIGHT } else { 0. };
@@ -786,7 +786,7 @@ fn usage(g: &Graphics, app: &Widget, title: &Font, small: &Font, hits: &mut Hits
             email_line(
                 g,
                 email,
-                Rect::new(44., y, 306., 17.),
+                Rect::new(16., y, WIDTH - 32., 17.),
                 pal.muted,
                 app.panel_scale(),
             );
@@ -797,13 +797,11 @@ fn usage(g: &Graphics, app: &Widget, title: &Font, small: &Font, hits: &mut Hits
             &detail(app, p, false),
             small,
             pal.muted,
-            Rect::new(44., y, 308., 18.),
+            row(y),
             Align::Near,
         );
         y += 22.;
-        if credits(r, opts).is_some() {
-            coins(g, 18., y - 16., color);
-        } else {
+        if !showing_credits {
             segments(
                 g,
                 Rect::new(16., y, WIDTH - 32., 7.),

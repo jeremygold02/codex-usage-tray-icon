@@ -2,6 +2,8 @@
 //! sample, a settings change, or a stale account reading.
 use super::data::{Feed, Provider, Providers, Reading};
 use super::options::{Chime, Options};
+use crate::model::{Credits, LimitWindow, Usage};
+use crate::resets::REDEMPTION_QUIET_SECONDS;
 use crate::settings::IconMetric;
 use crate::tray::{copy_text, tray_data};
 use crate::win::APP_ICON_RESOURCE;
@@ -23,7 +25,84 @@ pub const WM_NOTIFICATION: u32 = WM_APP + 31;
 pub const CLAUDE_REMINDER_ID: u32 = 2;
 
 #[derive(Default)]
-pub struct Alerts([Option<Sample>; 2]);
+pub struct Alerts([ProviderAlerts; 2]);
+
+#[derive(Default)]
+struct ProviderAlerts {
+    threshold: Option<Sample>,
+    weekly: Allowance,
+    five_hour: Allowance,
+    balance: Option<f64>,
+    plan: Option<String>,
+}
+
+#[derive(Default)]
+struct Allowance {
+    remaining: Option<i32>,
+    redeemed_until: Option<i64>,
+}
+
+impl Allowance {
+    fn increase(&mut self, window: Option<&LimitWindow>, now: i64) -> Option<i32> {
+        // Expired windows briefly disappear before the provider reports the
+        // new allowance. Keep the previous value across that gap.
+        let remaining = window?.remaining_percent();
+        let previous = self.remaining.replace(remaining);
+        let covered = self.redeemed_until.is_some_and(|end| now <= end);
+        if remaining == 100 || !covered {
+            self.redeemed_until = None;
+        }
+        (remaining > previous? && !covered).then_some(remaining)
+    }
+}
+
+impl ProviderAlerts {
+    fn redeemed(&mut self, now: i64, confirmed: bool) {
+        for window in [&mut self.weekly, &mut self.five_hour] {
+            // A confirmed use can precede even the first sample at startup.
+            // An inferred use already includes at least one recovered window.
+            if confirmed || window.remaining != Some(100) {
+                window.redeemed_until = Some(now.saturating_add(REDEMPTION_QUIET_SECONDS));
+            }
+        }
+    }
+
+    fn restored(&mut self, usage: &Usage, now: i64, removed_unexpired: bool) -> Option<String> {
+        let weekly = self.weekly.increase(usage.weekly.as_ref(), now);
+        let five = self.five_hour.increase(usage.five_hour.as_ref(), now);
+        let detail = match (weekly, five) {
+            (None, None) => return None,
+            (Some(w), Some(h)) if w == h => format!("Weekly and 5-hour · {w}% remaining"),
+            (Some(w), Some(h)) => format!("Weekly {w}% · 5-hour {h}% remaining"),
+            (Some(w), None) => format!("Weekly · {w}% remaining"),
+            (None, Some(h)) => format!("5-hour · {h}% remaining"),
+        };
+        let event = if removed_unexpired {
+            self.redeemed(now, false);
+            "Banked reset used"
+        } else if weekly == Some(100) || five == Some(100) {
+            "Limit reset"
+        } else {
+            "Allowance restored"
+        };
+        Some(format!("{event} · {detail}"))
+    }
+
+    fn credits_added(&mut self, credits: Option<Credits>) -> Option<String> {
+        let Credits::Balance(balance) = credits? else {
+            self.balance = None;
+            return None;
+        };
+        let previous = self.balance.replace(balance)?;
+        (balance > previous).then(|| {
+            format!(
+                "Credits added · +{} · {} available",
+                Credits::Balance(balance - previous).label(false),
+                Credits::Balance(balance).label(false)
+            )
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -45,14 +124,8 @@ impl Sample {
         })
     }
     fn transition(self, next: Self, options: Options) -> Option<String> {
-        if self.weekly != next.weekly {
+        if self.weekly != next.weekly || self.end != next.end || next.used < self.used {
             return None;
-        }
-        if self.end != next.end || next.used < self.used {
-            return (options.reset_alert
-                && next.used < self.used
-                && (self.end != next.end || self.used >= 100.))
-                .then(|| "Allowance restored".into());
         }
         if next.used >= 100. && self.used < 100. && options.exhausted {
             return Some("Usage limit reached".into());
@@ -72,17 +145,58 @@ impl Sample {
 }
 
 impl Alerts {
-    pub fn observe(&mut self, feed: &Feed, options: Options) -> Option<String> {
-        let mut lines = vec![];
+    pub fn observe(&mut self, feed: &mut Feed, options: Options, now: i64) -> Option<String> {
+        let notices = feed.banked.take_notices();
+        let mut lines = notices.lines;
         for (slot, provider) in self.0.iter_mut().zip([Provider::Codex, Provider::Claude]) {
+            let codex = provider == Provider::Codex;
+            if (codex && options.providers == Providers::Claude)
+                || (!codex && options.providers == Providers::Codex)
+            {
+                *slot = ProviderAlerts::default();
+                continue;
+            }
+            if codex && notices.redeemed {
+                slot.redeemed(now, true);
+            }
             let reading = feed.reading(provider);
-            let Some(next) = Sample::from(reading, options.metric(provider)) else {
-                if reading.stale || reading.usage.is_none() {
-                    *slot = None;
+            let Some(usage) = reading.usage.as_ref().filter(|_| !reading.stale) else {
+                slot.threshold = None;
+                continue;
+            };
+            if let Some(plan) = &usage.plan_type {
+                if slot
+                    .plan
+                    .as_ref()
+                    .is_some_and(|old| !old.eq_ignore_ascii_case(plan))
+                {
+                    *slot = ProviderAlerts::default();
                 }
+                slot.plan.clone_from(&usage.plan_type);
+            }
+            // Keep both windows independent of the tile selection and wait
+            // for an in-flight auto-use result before announcing a recovery.
+            if !codex || !feed.banked.running() {
+                if let Some(alert) = slot
+                    .restored(usage, now, codex && notices.removed_unexpired)
+                    .filter(|_| options.reset_alert)
+                {
+                    lines.push(format!("{} · {alert}", provider.name()));
+                }
+            }
+            if codex {
+                if let Some(alert) = slot
+                    .credits_added(usage.credits)
+                    .filter(|_| options.credit_alert)
+                {
+                    lines.push(format!("Codex · {alert}"));
+                }
+            }
+            let Some(next) = Sample::from(reading, options.metric(provider)) else {
                 continue;
             };
             if let Some(alert) = slot
+                .threshold
                 .replace(next)
                 .and_then(|before| before.transition(next, options))
             {
@@ -198,6 +312,170 @@ pub fn remove(host: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{FIVE_HOUR_MINUTES, WEEKLY_MINUTES};
+
+    fn usage(weekly: i32, five_hour: i32) -> Usage {
+        let window = |left, minutes| {
+            Some(LimitWindow {
+                used_percent: f64::from(100 - left),
+                window_minutes: minutes,
+                resets_at: Some(5000),
+            })
+        };
+        Usage::from_windows(
+            100,
+            window(five_hour, FIVE_HOUR_MINUTES),
+            window(weekly, WEEKLY_MINUTES),
+        )
+    }
+
+    #[test]
+    fn either_window_can_reset_regardless_of_the_tile() {
+        let mut feed = Feed::new();
+        let mut alerts = Alerts::default();
+        let opts = Options {
+            codex: IconMetric::Weekly,
+            ..Options::defaults()
+        };
+        feed.codex.usage = Some(usage(100, 100));
+        assert!(alerts.observe(&mut feed, opts, 100).is_none());
+        feed.codex.usage = Some(usage(99, 99));
+        assert!(alerts.observe(&mut feed, opts, 101).is_none());
+        feed.codex.usage = Some(usage(99, 100));
+        assert_eq!(
+            alerts.observe(&mut feed, opts, 102).as_deref(),
+            Some("Codex · Limit reset · 5-hour · 100% remaining")
+        );
+        assert!(alerts.observe(&mut feed, opts, 103).is_none());
+        feed.codex.usage = Some(usage(0, 0));
+        alerts.observe(&mut feed, opts, 104);
+        feed.codex.usage = Some(Usage::from_windows(105, None, None));
+        assert!(alerts.observe(&mut feed, opts, 105).is_none());
+        feed.codex.usage = Some(usage(100, 100));
+        assert_eq!(
+            alerts.observe(&mut feed, opts, 106).as_deref(),
+            Some("Codex · Limit reset · Weekly and 5-hour · 100% remaining")
+        );
+    }
+
+    #[test]
+    fn partial_recovery_and_full_reset_use_the_reported_percentage() {
+        let mut state = ProviderAlerts::default();
+        assert!(state.restored(&usage(0, 40), 100, false).is_none());
+        assert_eq!(
+            state.restored(&usage(99, 39), 101, false).as_deref(),
+            Some("Allowance restored · Weekly · 99% remaining")
+        );
+        assert_eq!(
+            state.restored(&usage(100, 39), 102, false).as_deref(),
+            Some("Limit reset · Weekly · 100% remaining")
+        );
+        assert!(state.restored(&usage(100, 39), 103, false).is_none());
+    }
+
+    #[test]
+    fn credit_gains_are_independent_of_the_tile_and_limit_alert() {
+        let mut feed = Feed::new();
+        let mut alerts = Alerts::default();
+        let opts = Options {
+            credits: false,
+            history: false,
+            reset_alert: false,
+            ..Options::defaults()
+        };
+        let mut sample = usage(70, 99);
+        sample.credits = Some(Credits::Balance(10.));
+        feed.codex.usage = Some(sample.clone());
+        assert!(alerts.observe(&mut feed, opts, 100).is_none());
+        for credits in [Some(Credits::Balance(9.)), None, Some(Credits::Balance(9.))] {
+            sample.credits = credits;
+            feed.codex.usage = Some(sample.clone());
+            assert!(alerts.observe(&mut feed, opts, 101).is_none());
+        }
+        sample = usage(100, 100);
+        sample.credits = Some(Credits::Balance(11.25));
+        feed.codex.usage = Some(sample.clone());
+        feed.codex.stale = true;
+        assert!(alerts.observe(&mut feed, opts, 102).is_none());
+        feed.codex.stale = false;
+        assert_eq!(
+            alerts.observe(&mut feed, opts, 103).as_deref(),
+            Some("Codex · Credits added · +2.25 · 11.25 available")
+        );
+        assert!(alerts.observe(&mut feed, opts, 104).is_none());
+        sample.credits = Some(Credits::Unlimited);
+        feed.codex.usage = Some(sample.clone());
+        assert!(alerts.observe(&mut feed, opts, 105).is_none());
+        sample.credits = Some(Credits::Balance(90.));
+        feed.codex.usage = Some(sample);
+        assert!(alerts.observe(&mut feed, opts, 106).is_none());
+    }
+
+    #[test]
+    fn confirmed_use_at_startup_and_external_use_each_cover_their_recovery() {
+        let mut state = ProviderAlerts::default();
+        state.redeemed(100, true);
+        assert!(state.restored(&usage(0, 30), 101, false).is_none());
+        assert!(state.restored(&usage(100, 100), 102, false).is_none());
+        assert!(state.restored(&usage(25, 60), 103, false).is_none());
+        assert_eq!(
+            state.restored(&usage(100, 60), 104, true).as_deref(),
+            Some("Banked reset used · Weekly · 100% remaining")
+        );
+        assert!(state.restored(&usage(100, 100), 105, false).is_none());
+    }
+
+    #[test]
+    fn disabled_alerts_and_changes_of_plan_do_not_generate_refills() {
+        let mut feed = Feed::new();
+        let mut alerts = Alerts::default();
+        let opts = Options {
+            reset_alert: false,
+            credit_alert: false,
+            ..Options::defaults()
+        };
+        let mut sample = usage(0, 0);
+        sample.plan_type = Some("first".into());
+        sample.credits = Some(Credits::Balance(0.));
+        feed.codex.usage = Some(sample);
+        assert!(alerts.observe(&mut feed, opts, 100).is_none());
+        let mut sample = usage(50, 50);
+        sample.plan_type = Some("first".into());
+        sample.credits = Some(Credits::Balance(1.));
+        feed.codex.usage = Some(sample);
+        assert!(alerts.observe(&mut feed, opts, 101).is_none());
+        assert!(alerts
+            .observe(&mut feed, Options::defaults(), 102)
+            .is_none());
+        let mut sample = usage(100, 100);
+        sample.plan_type = Some("second".into());
+        sample.credits = Some(Credits::Balance(2.));
+        feed.codex.usage = Some(sample);
+        assert!(alerts
+            .observe(&mut feed, Options::defaults(), 103)
+            .is_none());
+    }
+
+    #[test]
+    fn redemption_covers_staggered_readings_and_rearms_per_window() {
+        let mut state = ProviderAlerts::default();
+        state.restored(&usage(0, 0), 100, false);
+        state.redeemed(101, true);
+        assert!(state.restored(&usage(0, 0), 102, false).is_none());
+        assert!(state.restored(&usage(99, 0), 103, false).is_none());
+        assert!(state.restored(&usage(100, 0), 104, false).is_none());
+        assert!(state.restored(&usage(99, 100), 105, false).is_none());
+        assert_eq!(
+            state.restored(&usage(100, 100), 106, false).as_deref(),
+            Some("Limit reset · Weekly · 100% remaining")
+        );
+        state.restored(&usage(80, 70), 107, false);
+        state.redeemed(108, true);
+        assert!(state
+            .restored(&usage(100, 100), 109 + REDEMPTION_QUIET_SECONDS, false)
+            .is_some());
+    }
+
     #[test]
     fn audible_preview_leaves_normal_alert_preferences_alone() {
         for sound in [false, true] {
@@ -270,15 +548,21 @@ mod tests {
         feed.claude.usage = Some(sample(99.));
         feed.sync_active(&mut opts);
         assert_eq!(feed.visible(opts.providers), [Provider::Claude]);
-        assert!(alerts.observe(&feed, opts).is_none());
+        assert!(alerts.observe(&mut feed, opts, 100).is_none());
         feed.claude.usage = Some(sample(100.));
         feed.sync_active(&mut opts);
         assert_eq!(feed.visible(opts.providers), [Provider::Codex]);
         assert_eq!(
-            alerts.observe(&feed, opts).as_deref(),
+            alerts.observe(&mut feed, opts, 101).as_deref(),
             Some("Claude · Usage limit reached")
         );
-        assert!(alerts.observe(&feed, opts).is_none());
+        assert!(alerts.observe(&mut feed, opts, 102).is_none());
+        feed.claude.usage = Some(sample(0.));
+        assert_eq!(feed.visible(opts.providers), [Provider::Codex]);
+        assert_eq!(
+            alerts.observe(&mut feed, opts, 103).as_deref(),
+            Some("Claude · Limit reset · Weekly · 100% remaining")
+        );
     }
 
     #[test]
@@ -298,7 +582,7 @@ mod tests {
         assert!(sample(90.).transition(sample(91.), opts).is_none());
         assert!(sample(99.9).transition(sample(100.), opts).is_some());
         assert!(sample(100.).transition(sample(100.), opts).is_none());
-        assert!(sample(100.).transition(sample(0.), opts).is_some());
+        assert!(sample(100.).transition(sample(0.), opts).is_none());
         assert!(sample(0.)
             .transition(
                 Sample {

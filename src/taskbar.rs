@@ -468,8 +468,10 @@ impl Widget {
             false,
             self.page.is_some(),
         );
-        if let Some(notice) = self.feed.banked.take_notice() {
-            alerts::show(self.host, opts, false, &notice);
+        if redraw || time_changed {
+            if let Some(notice) = self.alerts.observe(&mut self.feed, opts, now) {
+                alerts::show(self.host, opts, false, &notice);
+            }
         }
         if !self.feed.banked.running() {
             if let Some(staged) = self.updates.take_ready() {
@@ -487,9 +489,6 @@ impl Widget {
                 opts.method,
                 opts.quiet_hours,
             );
-            if let Some(notice) = self.alerts.observe(&self.feed, opts) {
-                alerts::show(self.host, opts, false, &notice);
-            }
         }
         let layout = render::layout(&self.feed, opts);
         let width = layout.last().map_or(70., |(_, r)| r.right());
@@ -777,7 +776,8 @@ impl Widget {
                 self.status = Some("Shortcut in use");
             }
         }
-        self.alerts = alerts::Alerts::default();
+        // The forced tick updates each baseline without forgetting a pending
+        // redemption when a setting changes between the two readings.
         if options.save().is_err() {
             self.status = Some("Couldn’t save settings");
             // Never enable an irreversible action when the opt-in was not saved.

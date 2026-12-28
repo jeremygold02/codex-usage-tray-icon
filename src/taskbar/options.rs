@@ -130,6 +130,8 @@ pub struct Options {
     pub critical: i32,
     pub exhausted: bool,
     pub reset_alert: bool,
+    pub banked_alert: bool,
+    pub credit_alert: bool,
     pub auto_use: bool,
     pub lead_minutes: i32,
     pub expiry_hours: i32,
@@ -319,7 +321,9 @@ impl Options {
             low,
             critical: threshold("critical", &CRITICAL_LEVELS, 5),
             exhausted: v["exhausted"].as_bool().unwrap_or(false),
-            reset_alert: v["resetAlert"].as_bool().unwrap_or(false),
+            reset_alert: v["resetAlert"].as_bool().unwrap_or(true),
+            banked_alert: v["bankedAlert"].as_bool().unwrap_or(true),
+            credit_alert: v["creditAlert"].as_bool().unwrap_or(true),
             auto_use: v["autoUse"].as_bool().unwrap_or(false),
             lead_minutes: v["leadMinutes"].as_i64().unwrap_or(5).clamp(1, 120) as i32,
             expiry_hours: v["expiryHours"].as_i64().unwrap_or(0).clamp(0, 72) as i32,
@@ -348,7 +352,7 @@ impl Options {
     }
 
     fn encode(self) -> Value {
-        json!({
+        let mut saved = json!({
             "providers":format!("{:?}",self.providers), "claudeFirst":self.claude_first,
             "lastActive": self.last_active.map(Provider::name),
             "codexLimit":self.codex.name(), "claudeLimit":self.claude.name(),
@@ -360,13 +364,17 @@ impl Options {
             "resetTimes":self.resets, "lastUpdated":self.updated,
             "refresh":self.refresh, "animations":format!("{:?}",self.animations),
             "hotkey":self.hotkey, "low":self.low, "critical":self.critical,
-            "exhausted":self.exhausted, "resetAlert":self.reset_alert, "quiet":self.quiet,
+            "exhausted":self.exhausted, "quiet":self.quiet,
             "autoUse":self.auto_use, "leadMinutes":self.lead_minutes, "expiryHours":self.expiry_hours,
             "claudeReminder":self.claude_reminder.map(|r| json!({"expiry":r.expiry,"minutes":r.minutes})),
             "sound":self.sound, "chime":format!("{:?}",self.chime), "showEmails":self.emails, "dailyHistory":self.history,
             "estimates":self.estimates, "forecast":self.method.name(), "quietHours":self.quiet_hours.name(),
             "autoCheck":self.auto_check, "autoInstall":self.auto_install
-        })
+        });
+        saved["resetAlert"] = self.reset_alert.into();
+        saved["bankedAlert"] = self.banked_alert.into();
+        saved["creditAlert"] = self.credit_alert.into();
+        saved
     }
 
     pub fn save(self) -> std::io::Result<()> {
@@ -457,7 +465,9 @@ mod tests {
                 && defaults.low == 20
                 && defaults.critical == 5
                 && !defaults.sound
-                && !defaults.reset_alert
+                && defaults.reset_alert
+                && defaults.banked_alert
+                && defaults.credit_alert
                 && !defaults.exhausted
         );
         let edited = Options {
@@ -487,7 +497,9 @@ mod tests {
             low: 15,
             critical: 10,
             exhausted: true,
-            reset_alert: true,
+            reset_alert: false,
+            banked_alert: false,
+            credit_alert: false,
             auto_use: true,
             lead_minutes: 7,
             expiry_hours: 12,
