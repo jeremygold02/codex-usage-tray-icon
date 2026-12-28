@@ -56,7 +56,8 @@ Already running the Rust tray app? Its [built-in updater](#updates) can install 
 | <img src="docs/images/settings-appearance.png" width="340" alt="Dark Appearance settings with Dock right, monitor selection and edge offset"> | <img src="docs/images/settings-floating.png" width="340" alt="Light Appearance settings with Ring, Floating and Always on top selected"> |
 
 - **Theme and background** let you follow Windows with **Auto**, or choose **Dark**, **Light** or **OLED**. Set the tiles to **Clear** for transparency, **Tint**, **Solid** or **Black**. Pick an accent and choose whether to keep each provider’s own color.
-- **Scale** offers **Small**, **Normal** and **Large**. The widget follows each monitor’s DPI. Panels also shrink slightly on narrower secondary displays. You can turn off hover details independently.
+- **Scale** offers **Small**, **Normal** and **Large**. The widget follows each monitor’s DPI. Panels also shrink slightly on narrower secondary displays.
+- **Hover details**, **Show reset times** and **Show last update** are independent switches at the bottom of **Appearance**.
 - **Dock left** and **Dock right** let you pick one monitor or **All** and adjust the edge offset. On the right, the widget shares space with BatTray through the [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol). By default, usage sits between BatTray and the notification area. If BatTray closes, the tiles move into the free space. A custom widget order takes precedence.
 - **Floating** gives you one movable widget and remembers where you leave it. **Always on top** starts enabled. If you had selected **All**, docking again restores the copies on each taskbar.
 
@@ -72,33 +73,33 @@ If a custom shell covers the tiles even though Windows reports them as visible, 
 | :---: | :---: |
 | <img src="docs/images/settings-usage.png" width="340" alt="Provider selection, limit choices, credits, account privacy and forecast settings"> | <img src="docs/images/settings-alerts.png" width="340" alt="Low and critical warnings, allowance recovery, new banked resets, credit increases and sound settings"> |
 
-**Choose what stays visible.** Show one provider, choose which comes first when showing both, or use **Active** for a single tile that follows observed usage. Active remembers your last provider through idle periods and restarts. It switches when it sees new consumption or when that provider runs out and the other still has capacity. A positive or unlimited Codex credit balance counts as available.
+**Choose what stays visible.** Select **Both** to show **First tile** and choose the order. Selecting **Codex** or **Claude** hides the other provider’s controls and keeps its preferences. **Active** shows one tile and keeps both providers’ limit settings available. It remembers your last provider through idle periods and restarts, switching on new consumption or when the active provider runs out and the other still has capacity. A positive or unlimited Codex credit balance counts as available.
 
 **Choose a limit per provider.** **Auto** shows the smaller remaining percentage and prefers weekly on a tie. **Weekly** and **5-hour** pin a window when available. Turn on **Show account emails in details** to identify each account in the tooltip and panel. Emails stay off the tiles.
 
 **Choose when Windows notifies you.** Low and critical warnings start at **20%** and **5% remaining**. You can change or disable either. Crossing both thresholds in one reading sends only the critical alert. **Limit reached** is a separate option.
 
-**Settings → Alerts** also has three independent switches for increases.
+Under **Alerts → Resets and credits**, you can control each notification separately.
 
 - **Allowance restored** reports increases in either the weekly or five-hour allowance, even when the tile shows the other limit. A return to 100% counts as a reset, including 99% to 100%. Using a banked reset and getting the allowance back produces one notification.
 - **New Codex banked reset** reports new resets available to use. Auto-use and expiry reminders can stay off.
 - **Codex credits added** shows the amount added and the new balance, even if the tile shows a percentage. The first reported balance sets the baseline.
 
-**Choose a sound.** Select **BatTray**, **Notify** or **Message**. **Test alert with sound** previews your choice even if regular alerts are silent. Quiet mode suppresses alerts during fullscreen apps and presentations.
+**Choose a sound.** Under **Sound and quiet mode**, select **BatTray**, **Notify** or **Message**. **Test alert with sound** previews your choice even if regular alerts are silent. Quiet mode suppresses alerts during fullscreen apps and presentations.
 
 ### Resets and system
 
 | Resets | System |
 | :---: | :---: |
-| <img src="docs/images/settings-resets.png" width="340" alt="Codex banked resets, automatic use and reminders alongside Claude reset reminders"> | <img src="docs/images/settings-system.png" width="340" alt="Codex fallback interval, timestamps, animations, hotkey, startup and update controls"> |
+| <img src="docs/images/settings-resets.png" width="340" alt="Codex banked resets, automatic use and reminders alongside Claude reset reminders"> | <img src="docs/images/settings-system.png" width="340" alt="Online refresh interval, Windows preferences and app updates"> |
 
 **Codex banked resets** restore allowance. They are separate from the [credit balance](#history-and-credits). Use **Check now** to refresh availability and set a reminder from 1 to 48 hours before expiry.
 
-> **Using a banked reset is irreversible.** Auto-use is off for new installations. If you enable it, choose **1–120 minutes** before expiry and keep the widget running with Codex enabled. The widget checks the account again and only uses an eligible, unexpired reset if you have spent some allowance. It saves the request before submitting it so retries can reuse the same request key.
+> **Using a banked reset is irreversible.** Auto-use is off for new installations. Turn on **Auto-use expiring resets** to reveal **Minutes before expiry** (1–120). Keep the widget running with Codex enabled. The widget checks the account again and only uses an eligible, unexpired reset if you have spent some allowance. It saves the request before submitting it so retries can reuse the same request key.
 
-**Claude resets** require [confirmation in Claude’s Usage settings](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset). Choose **Set reminder**, enter the expiry in local time and pick a lead time. Click the one-time notification or **Open Claude usage** to confirm the reset yourself.
+**Claude resets** require [confirmation in Claude’s Usage settings](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset). Choose **Set reminder**, enter the expiry in local time and pick a lead time. Click the one-time notification or **Open Claude usage** to confirm the reset yourself. A pending Claude reminder stays editable even if you switch to Codex only.
 
-**System** controls how often Codex checks online when local data is missing. Choose 30 seconds, 60 seconds, 3 minutes or 5 minutes. You can also show reset and update times, follow the Windows animation setting or force animations on or off, enable the hotkey, start with Windows and manage [updates](#updates).
+**System → Online refresh interval** controls how often Codex checks online when local data is missing or stale. Choose 30 seconds, 60 seconds, 3 minutes or 5 minutes. Claude checks every 5 minutes when needed. The **Windows** and **App updates** sections cover animations, the hotkey, startup and [updates](#updates).
 
 ## History and credits
 
@@ -122,7 +123,7 @@ Click the chart icon next to a provider to inspect the current cycle. Switch bet
 
 The **blue line** follows recorded readings. Dashes mark gaps longer than two hours. The **amber line** projects the remaining allowance through the next reset. If usage is likely to stay within the allowance, the panel says **Will last until reset**. Otherwise it estimates when you’ll run out.
 
-Under **Usage → Forecast**, choose **Learned routine** to account for repeated work patterns or **Recent pace** to follow recent consumption. **Learn quiet hours** lets the estimate account for regular breaks. You can hide estimates and seven-day history separately.
+In **Usage**, enable **Show depletion estimates** and expand **Forecast settings**. Choose **Learned routine** to account for repeated work patterns or **Recent pace** to follow recent consumption. **Learn quiet hours** appears only for **Learned routine** and lets the estimate account for regular breaks. You can hide estimates and seven-day history separately.
 
 <details>
 <summary>How the estimates work</summary>

@@ -16,6 +16,7 @@ pub const SETTINGS_HEIGHT: f32 = 465.;
 pub enum Tab {
     Appearance,
     Usage,
+    UsageExpanded,
     Alerts,
     Resets,
     ClaudeReminder(super::options::ClaudeReminder),
@@ -139,7 +140,7 @@ fn segments(g: &Graphics, r: Rect, count: i32, percent: Option<i32>, color: u32,
     }
 }
 
-fn symbol(g: &Graphics, provider: Provider, x: f32, y: f32, size: f32, ink: u32) {
+pub(super) fn symbol(g: &Graphics, provider: Provider, x: f32, y: f32, size: f32, ink: u32) {
     let s = size / 16.;
     let point = |a: f32, b: f32| (x + a * s, y + b * s);
     match provider {
