@@ -309,6 +309,12 @@ pub fn layout(feed: &Feed, opts: Options) -> Vec<(Provider, Rect)> {
         .collect()
 }
 
+fn tile_font() -> Option<Font> {
+    // BatTray uses the same Segoe UI Bold face in full and compact tiles.
+    // GDI+ needs a fraction more height to match its GDI digits at 125% DPI.
+    Font::new(&["Segoe UI", "Segoe UI Variable Text", "Arial"], 13.1, true)
+}
+
 pub fn tiles(g: &Graphics, app: &Widget, hover: Option<Provider>) {
     let opts = app.options;
     let mut pal = app.palette();
@@ -327,7 +333,7 @@ pub fn tiles(g: &Graphics, app: &Widget, hover: Option<Provider>) {
         );
     }
     let compact = opts.style == Style::Compact;
-    let Some(font) = Font::new(FONTS, if compact { 11.5 } else { 13. }, true) else {
+    let Some(font) = tile_font() else {
         return;
     };
     for &(p, r) in &app.layout {
@@ -408,7 +414,7 @@ pub fn tiles(g: &Graphics, app: &Widget, hover: Option<Provider>) {
             &text,
             &font,
             ink,
-            Rect::new(x, cy - 12., r.right() - x - 3., 24.),
+            Rect::new(x, cy.round() - 12., r.right() - x - 3., 24.),
             Align::Center,
         );
         if bar {
@@ -1026,6 +1032,23 @@ mod tests {
     use crate::model::{LimitWindow, Usage, FIVE_HOUR_MINUTES, WEEKLY_MINUTES};
     use crate::settings::IconMetric;
     use crate::taskbar::data::Providers;
+
+    #[test]
+    fn taskbar_values_fit_the_narrowest_tiles() {
+        use crate::gfx::{tests::Canvas, GdiPlus};
+
+        let _gdi = GdiPlus::start().unwrap();
+        let canvas = Canvas::new(100, 36);
+        let g = canvas.graphics();
+        let font = tile_font().unwrap();
+        // Text style leaves 36 logical pixels beside the Codex icon.
+        let (width, height) = g.measure("100%", &font);
+        assert!(width <= 36. && height <= 24.);
+        for balance in [0.001, 99_999., 100_000.] {
+            let label = Credits::Balance(balance).label(true);
+            assert!(g.measure(&label, &font).0 <= 50., "{label}");
+        }
+    }
 
     #[test]
     fn compact_hover_cards_preserve_primary_size_and_fit_long_estimates() {
