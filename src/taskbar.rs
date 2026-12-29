@@ -129,6 +129,7 @@ struct Widget {
     updates: updates::Updates,
     staged: Option<update::StagedUpdate>,
     alerts: alerts::Alerts,
+    pending_alerts: alerts::Pending,
     status: Option<&'static str>,
     startup: bool,
     dark: bool,
@@ -221,6 +222,7 @@ unsafe fn run_windows(startup: update::Startup, floating: bool) -> Option<update
         updates: updates::Updates::new(&startup),
         staged: None,
         alerts: alerts::Alerts::default(),
+        pending_alerts: alerts::Pending::default(),
         status: None,
         startup: std::env::current_exe().is_ok_and(|path| startup::is_enabled(&path)),
         dark: ThemeChoice::System.resolve_dark(),
@@ -449,16 +451,6 @@ impl Widget {
         let mut redraw = force || changed || manual;
         if time_changed {
             self.minute = minute;
-            if let Some(r) = opts.claude_reminder {
-                if r.complete(now, || {
-                    alerts::claude_reminder(self.host, opts, r.expiry, now)
-                }) {
-                    self.options.claude_reminder = None;
-                    if self.options.save().is_err() {
-                        self.status = Some("Couldn’t clear reminder");
-                    }
-                }
-            }
             let dark = ThemeChoice::System.resolve_dark();
             redraw |= self.dark != dark && opts.theme == options::Theme::Auto;
             self.dark = dark;
@@ -473,8 +465,20 @@ impl Widget {
         );
         if redraw || time_changed {
             if let Some(notice) = self.alerts.observe(&mut self.feed, opts, now) {
-                alerts::show(self.host, opts, false, &notice);
+                self.pending_alerts.push(now, &notice);
             }
+        }
+        // A fullscreen app can lose focus between provider refreshes.
+        let delivered = self.pending_alerts.deliver(self.host, opts, now);
+        if opts
+            .claude_reminder
+            .is_some_and(|r| r.complete(now, || delivered))
+        {
+            self.options.claude_reminder = None;
+            if self.options.save().is_err() {
+                self.status = Some("Couldn’t clear reminder");
+            }
+            redraw = true;
         }
         if !self.feed.banked.running() {
             if let Some(staged) = self.updates.take_ready() {
@@ -876,12 +880,7 @@ impl Widget {
                 self.draw_popup();
             }
             Action::Preview => {
-                if alerts::show(
-                    self.host,
-                    self.options,
-                    true,
-                    "This is how Codex and Claude usage alerts will appear.",
-                ) {
+                if alerts::preview(self.host, self.options) {
                     self.dismiss();
                     self.hover = None;
                 } else {

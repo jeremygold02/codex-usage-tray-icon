@@ -5,6 +5,7 @@ use super::options::{Chime, Options};
 use crate::model::{Credits, LimitWindow, Usage};
 use crate::resets::REDEMPTION_QUIET_SECONDS;
 use crate::settings::IconMetric;
+use crate::timefmt::{format_clock, format_date_time};
 use crate::tray::{copy_text, tray_data};
 use crate::win::APP_ICON_RESOURCE;
 use windows_sys::w;
@@ -212,41 +213,116 @@ impl Alerts {
     }
 }
 
+/// Observation advances the usage baseline even while Windows is busy. Keep
+/// the resulting events until the shell accepts a single catch-up banner.
+#[derive(Default)]
+pub struct Pending {
+    lines: Vec<(i64, String)>,
+    omitted: usize,
+    retry_at: i64,
+}
+
+impl Pending {
+    pub fn push(&mut self, now: i64, notice: &str) {
+        // Keep the newest batch first, preserving order within each reading.
+        for line in notice.lines().rev() {
+            if self.lines.len() == 8 {
+                self.lines.pop();
+                self.omitted += 1;
+            }
+            self.lines.insert(0, (now, line.to_owned()));
+        }
+    }
+
+    pub fn deliver(&mut self, host: HWND, options: Options, now: i64) -> bool {
+        self.flush(options, now, windows_ready, |reminder, text| {
+            notify(host, options, false, reminder, text)
+        })
+    }
+
+    fn flush(
+        &mut self,
+        options: Options,
+        now: i64,
+        ready: impl FnOnce() -> bool,
+        send: impl FnOnce(bool, &str) -> bool,
+    ) -> bool {
+        // The saved reminder is already pending. Recheck its expiry and keep
+        // its click action even when ordinary alerts share the same banner.
+        let reminder = options
+            .claude_reminder
+            .filter(|r| now >= r.at() && now < r.expiry);
+        if (self.lines.is_empty() && reminder.is_none())
+            || now < self.retry_at
+            || (options.quiet && !ready())
+        {
+            return false;
+        }
+        let mut text = String::new();
+        if let Some(r) = reminder {
+            let end = format_date_time(r.expiry, now);
+            text = format!(
+                "Your saved Claude reset expires {end}. Click to open Usage and confirm in Claude."
+            );
+        }
+        let mut remaining = self.lines.len() + self.omitted;
+        for (at, line) in &self.lines {
+            let previous = text.len();
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            if *at < now {
+                text.push_str(&format_clock(*at));
+                text.push_str(" · ");
+            }
+            text.push_str(line);
+            // szInfo holds 255 UTF-16 units plus the terminator. Reserve
+            // space for a count instead of clipping a provider's message.
+            let reserve = if remaining > 1 { 32 } else { 0 };
+            if text.encode_utf16().count() + reserve > 255 {
+                text.truncate(previous);
+                break;
+            }
+            remaining -= 1;
+        }
+        if remaining > 0 {
+            text.push_str(&format!("\n+{remaining} more"));
+        }
+        if !send(reminder.is_some(), &text) {
+            self.retry_at = now + 5;
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+fn windows_ready() -> bool {
+    let mut state = 0;
+    // SAFETY: state is valid for the duration of the shell query.
+    unsafe { SHQueryUserNotificationState(&mut state) != 0 || state == QUNS_ACCEPTS_NOTIFICATIONS }
+}
+
 fn sound_enabled(options: Options, preview: bool) -> bool {
     preview || options.sound
 }
 
-/// A hidden shell registration allows native Windows notifications without
-/// putting another icon in the notification area. Recreate it after Explorer restarts.
-pub fn show(host: HWND, options: Options, preview: bool, text: &str) -> bool {
-    notify(host, options, preview, false, text)
-}
-
-pub fn claude_reminder(host: HWND, options: Options, expiry: i64, now: i64) -> bool {
-    let end = crate::timefmt::format_date_time(expiry, now);
+pub fn preview(host: HWND, options: Options) -> bool {
     notify(
         host,
         options,
-        false,
         true,
-        &format!(
-            "Your saved Claude reset expires {end}. Click to open Usage and confirm in Claude."
-        ),
+        false,
+        "This is how Codex and Claude usage alerts will appear.",
     )
 }
 
+/// A hidden shell registration allows native Windows notifications without
+/// putting another icon in the notification area. Recreate it after Explorer restarts.
 fn notify(host: HWND, options: Options, preview: bool, reminder: bool, text: &str) -> bool {
     // SAFETY: the host owns this ID, LoadIconW returns a shared resource, and
     // all strings are copied into the fixed-size notification data.
     unsafe {
-        let mut state = 0;
-        if !preview
-            && options.quiet
-            && SHQueryUserNotificationState(&mut state) == 0
-            && state != QUNS_ACCEPTS_NOTIFICATIONS
-        {
-            return false;
-        }
         let mut info = tray_data(host);
         if reminder {
             info.uID = CLAUDE_REMINDER_ID;
@@ -327,6 +403,133 @@ mod tests {
             window(five_hour, FIVE_HOUR_MINUTES),
             window(weekly, WEEKLY_MINUTES),
         )
+    }
+
+    #[test]
+    fn fullscreen_reset_is_delivered_once_on_the_first_ready_tick() {
+        let opts = Options::defaults();
+        let mut alerts = Alerts::default();
+        let mut pending = Pending::default();
+        let mut feed = Feed::new();
+        feed.codex.usage = Some(usage(88, 60));
+        assert!(alerts.observe(&mut feed, opts, 100).is_none());
+        feed.codex.usage = Some(usage(100, 60));
+        pending.push(101, &alerts.observe(&mut feed, opts, 101).unwrap());
+        assert!(!pending.flush(opts, 101, || false, |_, _| panic!("fullscreen")));
+        assert!(alerts.observe(&mut feed, opts, 160).is_none());
+        assert!(!pending.flush(opts, 160, || false, |_, _| panic!("still busy")));
+
+        // Alt-Tab alone must suffice, with no new provider observation.
+        assert!(pending.flush(
+            opts,
+            161,
+            || true,
+            |reminder, text| {
+                assert!(!reminder);
+                assert_eq!(
+                    text,
+                    format!(
+                        "{} · Codex · Limit reset · Weekly · 100% remaining",
+                        format_clock(101)
+                    )
+                );
+                true
+            }
+        ));
+        assert!(!pending.flush(opts, 162, || panic!("idle"), |_, _| panic!("duplicate")));
+    }
+
+    #[test]
+    fn overlapping_events_share_one_banner_and_retry_after_shell_failure() {
+        let opts = Options::defaults();
+        let mut pending = Pending::default();
+        pending.push(100, "Codex · Banked reset used\nCodex · Credits added");
+        assert!(!pending.flush(opts, 100, || false, |_, _| panic!("busy")));
+        pending.push(110, "Claude · Limit reset");
+        assert!(!pending.flush(opts, 110, || true, |_, _| false));
+        assert!(!pending.flush(opts, 111, || panic!("backoff"), |_, _| false));
+        assert!(pending.flush(
+            opts,
+            115,
+            || true,
+            |_, text| {
+                assert_eq!(text.lines().count(), 3);
+                assert_eq!(text.matches("Banked reset used").count(), 1);
+                assert!(text.contains("Claude · Limit reset"));
+                assert!(text.contains("Codex · Credits added"));
+                true
+            }
+        ));
+        assert!(!pending.flush(opts, 116, || true, |_, _| panic!("duplicate")));
+    }
+
+    #[test]
+    fn quiet_mode_off_skips_the_busy_check() {
+        let mut pending = Pending::default();
+        pending.push(100, "Codex · Limit reset");
+        let opts = Options {
+            quiet: false,
+            ..Options::defaults()
+        };
+        assert!(pending.flush(
+            opts,
+            100,
+            || panic!("quiet mode off"),
+            |_, text| {
+                assert_eq!(text, "Codex · Limit reset");
+                true
+            }
+        ));
+    }
+
+    #[test]
+    fn due_reminder_keeps_its_click_action_but_expired_reminders_are_skipped() {
+        let reminder = crate::taskbar::options::ClaudeReminder {
+            expiry: 200,
+            minutes: 1,
+        };
+        let opts = Options {
+            claude_reminder: Some(reminder),
+            ..Options::defaults()
+        };
+        for now in [150, 200] {
+            let mut pending = Pending::default();
+            assert!(!pending.flush(opts, 139, || panic!("early"), |_, _| false));
+            assert!(!pending.flush(opts, 140, || false, |_, _| panic!("busy")));
+            pending.push(141, "Codex · Limit reset");
+            let sent = pending.flush(
+                opts,
+                now,
+                || true,
+                |opens_claude, text| {
+                    assert_eq!(opens_claude, now < reminder.expiry);
+                    assert_eq!(text.contains("saved Claude reset"), opens_claude);
+                    assert!(text.contains("Codex · Limit reset"));
+                    true
+                },
+            );
+            assert!(sent);
+            assert!(reminder.complete(now, || sent));
+        }
+    }
+
+    #[test]
+    fn long_backlog_fits_the_shell_buffer_and_counts_older_alerts() {
+        let mut pending = Pending::default();
+        for i in 0..12 {
+            pending.push(100, &format!("Event {i} {}", "🔔".repeat(40)));
+        }
+        assert!(pending.flush(
+            Options::defaults(),
+            100,
+            || true,
+            |_, text| {
+                assert!(text.encode_utf16().count() <= 255);
+                assert!(text.starts_with("Event 11 "));
+                assert!(text.ends_with("\n+10 more"));
+                true
+            }
+        ));
     }
 
     #[test]
