@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
-use windows_sys::Win32::UI::Shell::{ShellExecuteW, NIN_BALLOONUSERCLICK};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
     GetCursorPos, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
@@ -155,9 +155,18 @@ pub fn request_floating() {
 }
 
 pub fn run(startup: update::Startup, floating: bool) -> Option<update::StagedUpdate> {
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
     let _graphics = GdiPlus::start()?;
-    // SAFETY: the host and all UI windows belong to the message-loop thread.
-    unsafe { run_windows(startup, floating) }
+    // SAFETY: keep the toast apartment alive for the UI message loop and
+    // balance successful initializations on the same thread.
+    unsafe {
+        let initialized = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
+        let staged = run_windows(startup, floating);
+        if initialized {
+            RoUninitialize();
+        }
+        staged
+    }
 }
 
 unsafe fn create(class: PCWSTR, style: u32) -> HWND {
@@ -260,7 +269,6 @@ unsafe fn run_windows(startup: update::Startup, floating: bool) -> Option<update
             }
             app.staged.take()
         });
-    alerts::remove(host);
     for hwnd in [tip, panel, host] {
         DestroyWindow(hwnd);
     }
@@ -329,10 +337,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 WM_HOTKEY if hwnd == app.host => app.toggle(Page::Usage),
                 WM_FLOAT if hwnd == app.host => app.force_floating(),
-                alerts::WM_NOTIFICATION
-                    if hwnd == app.host && lp as u32 == NIN_BALLOONUSERCLICK =>
-                {
-                    if wp == alerts::CLAUDE_REMINDER_ID as usize {
+                alerts::WM_NOTIFICATION if hwnd == app.host => {
+                    if wp != 0 {
                         app.invoke(Action::ClaudeUsage);
                     } else {
                         app.open(Page::Usage);

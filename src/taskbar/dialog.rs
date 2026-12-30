@@ -1,7 +1,6 @@
 //! Drawing and hit targets are generated together so a change in the number
 //! of monitors or selected provider never leaves stale buttons behind.
 use super::data::{Provider, Providers};
-use super::options::Chime;
 use super::options::{
     Animations, Background, ClaudeReminder, Options, Style, Theme, ACCENTS, CRITICAL_LEVELS,
     INTERVALS, LOW_LEVELS, SCALES,
@@ -706,14 +705,7 @@ pub fn draw(g: &Graphics, app: &Widget, tab: Tab) -> Hits {
                 Action::Preview,
                 false,
             );
-            f.choices(
-                "Chime",
-                &[Chime::BatTray, Chime::Notify, Chime::Message],
-                &["BatTray", "Notify", "Message"],
-                o.chime,
-                67.,
-                |chime| change(Options { chime, ..o }),
-            );
+            f.note("Windows controls the notification sound.", 1);
         }
         Tab::Resets => {
             let now = now_unix();

@@ -1,29 +1,21 @@
 //! Edge-triggered local notices. No notification is generated for the first
 //! sample, a settings change, or a stale account reading.
 use super::data::{Feed, Provider, Providers, Reading};
-use super::options::{Chime, Options};
+use super::options::Options;
 use crate::model::{Credits, LimitWindow, Usage};
 use crate::resets::REDEMPTION_QUIET_SECONDS;
 use crate::settings::IconMetric;
 use crate::timefmt::{format_clock, format_date_time};
-use crate::tray::{copy_text, tray_data};
-use crate::win::APP_ICON_RESOURCE;
-use windows_sys::w;
+use windows::core::{h, Result, HSTRING};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Media::Audio::{
-    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM,
-};
-use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_STATE,
-    NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
-    QUNS_ACCEPTS_NOTIFICATIONS,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, MB_ICONEXCLAMATION, WM_APP};
+use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_NOTIFICATION: u32 = WM_APP + 31;
-pub const CLAUDE_REMINDER_ID: u32 = 2;
+const APP_ID: &str = "JeremyGold.CodexUsageTray";
 
 #[derive(Default)]
 pub struct Alerts([ProviderAlerts; 2]);
@@ -317,72 +309,48 @@ pub fn preview(host: HWND, options: Options) -> bool {
     )
 }
 
-/// A hidden shell registration allows native Windows notifications without
-/// putting another icon in the notification area. Recreate it after Explorer restarts.
-fn notify(host: HWND, options: Options, preview: bool, reminder: bool, text: &str) -> bool {
-    // SAFETY: the host owns this ID, LoadIconW returns a shared resource, and
-    // all strings are copied into the fixed-size notification data.
-    unsafe {
-        let mut info = tray_data(host);
-        if reminder {
-            info.uID = CLAUDE_REMINDER_ID;
-        }
-        info.uFlags = NIF_INFO;
-        // Play the selected system notification sound once, independently of
-        // whether the shell itself would add a chime to this banner.
-        info.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
-        copy_text(
-            &mut info.szInfoTitle,
-            if preview {
-                "Usage monitor · Test alert"
-            } else if reminder {
-                "Claude · Reset reminder"
-            } else {
-                "Usage monitor"
-            },
-        );
-        copy_text(&mut info.szInfo, text);
-        if Shell_NotifyIconW(NIM_MODIFY, &info) == 0 {
-            let mut icon = tray_data(host);
-            icon.uID = info.uID;
-            icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE;
-            icon.uCallbackMessage = WM_NOTIFICATION;
-            copy_text(&mut icon.szTip, "Codex and Claude usage");
-            icon.dwStateMask = NIS_HIDDEN;
-            icon.dwState = NIS_HIDDEN;
-            icon.hIcon = LoadIconW(GetModuleHandleW(std::ptr::null()), APP_ICON_RESOURCE);
-            if Shell_NotifyIconW(NIM_ADD, &icon) == 0 || Shell_NotifyIconW(NIM_MODIFY, &info) == 0 {
-                return false;
-            }
-        }
-        if sound_enabled(options, preview) {
-            let alias = match options.chime {
-                Chime::BatTray => None,
-                Chime::Notify => Some(w!("Notification.Default")),
-                Chime::Message => Some(w!("Notification.IM")),
-            };
-            if alias.is_none_or(|name| {
-                PlaySoundW(
-                    name,
-                    std::ptr::null_mut(),
-                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM,
-                ) == 0
-            }) {
-                MessageBeep(MB_ICONEXCLAMATION);
-            }
-        }
-        true
-    }
+fn toast_content(title: &str, text: &str, sound: bool) -> Result<XmlDocument> {
+    // Leaving audio unspecified lets Windows choose and play the default once.
+    let audio = if sound {
+        ""
+    } else {
+        r#"<audio silent="true"/>"#
+    };
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual>{audio}</toast>"#
+    )))?;
+    let lines = xml.GetElementsByTagName(h!("text"))?;
+    lines.Item(0)?.SetInnerText(&HSTRING::from(title))?;
+    lines.Item(1)?.SetInnerText(&HSTRING::from(text))?;
+    Ok(xml)
 }
 
-pub fn remove(host: HWND) {
-    // SAFETY: removal applies only to this hidden host's own registration.
-    unsafe {
-        let mut icon = tray_data(host);
-        Shell_NotifyIconW(NIM_DELETE, &icon);
-        icon.uID = CLAUDE_REMINDER_ID;
-        Shell_NotifyIconW(NIM_DELETE, &icon);
-    }
+fn notify(host: HWND, options: Options, preview: bool, reminder: bool, text: &str) -> bool {
+    let title = if preview {
+        "Usage monitor · Test alert"
+    } else if reminder {
+        "Claude · Reset reminder"
+    } else {
+        "Usage monitor"
+    };
+    crate::startup::register_notification_sender(APP_ID, "Codex & Claude Usage")
+        && toast_content(title, text, sound_enabled(options, preview))
+            .and_then(|xml| show_toast(host, reminder, &xml))
+            .is_ok()
+}
+
+fn show_toast(host: HWND, reminder: bool, xml: &XmlDocument) -> Result<()> {
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+    let toast = ToastNotification::CreateToastNotification(xml)?;
+    let window = host as usize;
+    toast.Activated(&TypedEventHandler::new(move |_, _| {
+        // SAFETY: the callback only posts a value to the UI thread. No widget
+        // state or COM objects cross threads.
+        unsafe { PostMessageW(window as HWND, WM_NOTIFICATION, usize::from(reminder), 0) };
+        Ok(())
+    }))?;
+    notifier.Show(&toast)
 }
 
 #[cfg(test)]
@@ -677,6 +645,32 @@ mod tests {
         assert!(state
             .restored(&usage(100, 100), 109 + REDEMPTION_QUIET_SECONDS, false)
             .is_some());
+    }
+
+    #[test]
+    fn native_toast_uses_windows_audio_and_preserves_literal_usage_text() {
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
+        // SAFETY: this test owns the apartment on this thread until the XML is dropped.
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        for sound in [true, false] {
+            let message = "Credits <0.01 & usage\nClaude · 100%";
+            let xml = toast_content("Usage monitor", message, sound).unwrap();
+            let text = xml.GetElementsByTagName(h!("text")).unwrap();
+            assert_eq!(text.Item(1).unwrap().InnerText().unwrap(), message);
+            let audio = xml.GetElementsByTagName(h!("audio")).unwrap();
+            assert_eq!(audio.Length().unwrap(), u32::from(!sound));
+            if !sound {
+                assert!(xml
+                    .GetXml()
+                    .unwrap()
+                    .to_string()
+                    .contains(r#"silent="true""#));
+            }
+            // Construct the real Windows object without displaying the notification.
+            ToastNotification::CreateToastNotification(&xml).unwrap();
+        }
+        // SAFETY: matches the initialization above on this test thread.
+        unsafe { RoUninitialize() };
     }
 
     #[test]

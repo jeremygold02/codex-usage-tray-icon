@@ -40,13 +40,6 @@ pub enum Animations {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Chime {
-    BatTray,
-    Notify,
-    Message,
-}
-
 pub const ACCENTS: [u32; 6] = [
     0xFF00_67B8,
     0xFF24_B8EF,
@@ -139,7 +132,6 @@ pub struct Options {
     pub claude_reminder: Option<ClaudeReminder>,
     pub quiet: bool,
     pub sound: bool,
-    pub chime: Chime,
     pub emails: bool,
     pub history: bool,
     pub estimates: bool,
@@ -337,10 +329,6 @@ impl Options {
             claude_reminder: ClaudeReminder::decode(&v["claudeReminder"]),
             quiet: v["quiet"].as_bool().unwrap_or(true),
             sound: v["sound"].as_bool().unwrap_or(false),
-            chime: named(
-                &v["chime"],
-                &[Chime::BatTray, Chime::Notify, Chime::Message],
-            ),
             emails: v["showEmails"].as_bool().unwrap_or(true),
             history: v["dailyHistory"].as_bool().unwrap_or(true),
             estimates: v["estimates"].as_bool().unwrap_or(true),
@@ -374,7 +362,7 @@ impl Options {
             "exhausted":self.exhausted, "quiet":self.quiet,
             "autoUse":self.auto_use, "leadMinutes":self.lead_minutes, "expiryHours":self.expiry_hours,
             "claudeReminder":self.claude_reminder.map(|r| json!({"expiry":r.expiry,"minutes":r.minutes})),
-            "sound":self.sound, "chime":format!("{:?}",self.chime), "showEmails":self.emails, "dailyHistory":self.history,
+            "sound":self.sound, "showEmails":self.emails, "dailyHistory":self.history,
             "estimates":self.estimates, "forecast":self.method.name(), "quietHours":self.quiet_hours.name(),
             "autoCheck":self.auto_check, "autoInstall":self.auto_install
         });
@@ -414,7 +402,16 @@ mod tests {
         assert!(r.complete(r.expiry, || panic!("expired")));
         assert!(ClaudeReminder::decode(&json!({"expiry":123,"minutes":0})).is_none());
         assert_eq!(Options::defaults().claude_reminder, None);
-        assert_eq!(Options::defaults().chime, Chime::BatTray);
+    }
+
+    #[test]
+    fn old_chime_settings_keep_the_sound_toggle_only() {
+        for sound in [true, false] {
+            let old = json!({"sound": sound, "chime": "Notify"});
+            let options = Options::decode(&old, IconMetric::Weekly);
+            assert_eq!(options.sound, sound);
+            assert!(options.encode().get("chime").is_none());
+        }
     }
 
     #[test]
@@ -536,7 +533,6 @@ mod tests {
             }),
             quiet: false,
             sound: true,
-            chime: Chime::Message,
             emails: false,
             history: false,
             estimates: false,

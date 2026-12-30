@@ -175,6 +175,19 @@ fn same_path(left: &Path, right: &Path) -> bool {
     result == CSTR_EQUAL
 }
 
+/// Give the unpackaged widget its own name in Windows notification settings.
+pub fn register_notification_sender(id: &str, name: &str) -> bool {
+    let path = format!(r"Software\Classes\AppUserModelId\{id}");
+    if Key::open(&path)
+        .and_then(|key| key.read_string("DisplayName"))
+        .as_deref()
+        == Some(name)
+    {
+        return true;
+    }
+    Key::create(&path).is_some_and(|key| key.write_string("DisplayName", OsStr::new(name)))
+}
+
 /// An open registry key under `HKEY_CURRENT_USER`.
 struct Key(HKEY);
 

@@ -87,7 +87,7 @@ Under **Alerts → Resets and credits**, you can control each notification separ
 - **New Codex banked reset** reports new resets available to use. Auto-use and expiry reminders can stay off.
 - **Codex credits added** shows the amount added and the new balance, even if the tile shows a percentage. The first reported balance sets the baseline.
 
-**Choose a sound.** Under **Sound and quiet mode**, select **BatTray**, **Notify** or **Message**. **Test alert with sound** previews your choice even if regular alerts are silent.
+**Sound and quiet mode.** Turn on **Play alert sound** to use the default Windows notification sound. **Test alert with sound** requests sound even when regular alerts are silent. Windows notification settings and Do Not Disturb still apply.
 
 **Quiet in fullscreen and presentations** holds alerts while Windows is busy. When you tab out or finish presenting and Windows accepts notifications again, the widget groups the missed alerts into one banner. Delayed alerts show the time they occurred. The widget keeps them in memory until delivery or exit. Expired Claude reminders are skipped.
 
