@@ -62,6 +62,7 @@ const TIP: PCWSTR = w!("UsageTaskbar.Tip");
 const PANEL: PCWSTR = w!("UsageTaskbar.Panel");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FLOAT: u32 = WM_APP + 0x40;
+const WM_TRAY_MOVED: u32 = WM_APP + 0x41;
 const TICK_MS: u32 = 400;
 const SPINNER_TIMER: usize = 2;
 const DRAG_TIMER: usize = 3;
@@ -289,6 +290,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         msg,
         WM_TIMER
             | WM_FLOAT
+            | WM_TRAY_MOVED
             | WM_LBUTTONDOWN
             | WM_LBUTTONUP
             | WM_CAPTURECHANGED
@@ -314,6 +316,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             let on_bar = app.bars.iter().any(|bar| bar.hwnd == hwnd);
             match msg {
+                WM_TRAY_MOVED if hwnd == app.host => {
+                    app.docking.tray_move_pending = false;
+                    if app.options.floating.is_none() {
+                        app.position_bars(false, false);
+                    }
+                }
                 WM_TIMER if hwnd == app.host && wp == DRAG_TIMER => {
                     app.track_drag(GetAsyncKeyState(VK_LBUTTON.into()) >= 0);
                 }
@@ -504,9 +512,16 @@ impl Widget {
             );
         }
         let layout = render::layout(&self.feed, opts);
-        let width = layout.last().map_or(70., |(_, r)| r.right());
         redraw |= layout != self.layout;
         self.layout = layout;
+        self.position_bars(redraw, refresh_popup || time_changed);
+    }
+
+    // Explorer can resize its notification area between ticks. Reuse the
+    // rendered layout without polling accounts, history or updates.
+    unsafe fn position_bars(&mut self, redraw: bool, refresh_popup: bool) {
+        let opts = self.options;
+        let width = self.layout.last().map_or(70., |(_, r)| r.right());
         if self.drag.is_some_and(|drag| drag.moving) {
             // The drag timer positions the window until the button is released.
             return;
@@ -530,7 +545,7 @@ impl Widget {
         if self.page.is_some() && outside_click(self.panel, self.active) {
             self.dismiss();
         }
-        if moved || redraw || refresh_popup || time_changed {
+        if moved || redraw || refresh_popup {
             self.draw_popup();
         }
     }
@@ -570,6 +585,14 @@ impl Widget {
     unsafe fn show_bar(&mut self, dock: Dock, redraw: bool, moved: &mut bool) -> bool {
         let index = self.bars.iter().position(|b| b.dock.parent == dock.parent);
         let changed = index.is_none_or(|i| self.bars[i].dock != dock);
+        // A layered window keeps its pixels across a move. Only rebuild the
+        // bitmap for new content, a size/DPI change or a departing highlight.
+        let repaint = redraw
+            || (changed && self.hover.is_some())
+            || index.is_none_or(|i| {
+                let old = self.bars[i].dock;
+                (old.width, old.height, old.dpi) != (dock.width, dock.height, dock.dpi)
+            });
         let i = if let Some(i) = index {
             self.bars[i].dock = dock;
             i
@@ -602,7 +625,7 @@ impl Widget {
                 return false;
             }
         }
-        if (changed || redraw) && !self.paint_bar(bar, !changed) {
+        if repaint && !self.paint_bar(bar, !changed) {
             return false;
         }
         if IsWindowVisible(bar.hwnd) == 0 {

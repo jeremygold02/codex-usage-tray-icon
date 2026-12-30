@@ -10,10 +10,32 @@ use taskbar_widgets::{layout, Measurer, Place, Taskbar, Widget};
 // The default order starts at the tray and sorts by ID. The user's explicit
 // widget order and hidden flags always take priority.
 const ID: &str = "jeremygold02.usage";
-type Widths = Vec<(isize, u32)>;
+type Widths = Vec<(isize, u32, Option<i32>)>;
+
+#[derive(Default)]
+struct TrayMeasurement {
+    left: Option<i32>,
+    mirror: Option<i32>,
+}
+
+impl TrayMeasurement {
+    fn edge(&self, dpi: u32, fallback: i32) -> i32 {
+        let Some(left) = self.left else {
+            return fallback;
+        };
+        // Mirrored XAML trays can have slightly different end padding.
+        // Preserve it as Explorer moves, but leave clock-only trays alone.
+        if let Some(mirror) = self.mirror {
+            if left.abs_diff(mirror) <= (16 * dpi).div_ceil(96) {
+                return fallback + (left - mirror);
+            }
+        }
+        left
+    }
+}
 #[derive(Default)]
 struct Placements {
-    windows: HashMap<isize, (Place, Option<i32>)>,
+    windows: HashMap<isize, (Place, TrayMeasurement)>,
     hidden: bool,
 }
 
@@ -113,7 +135,7 @@ impl Layout {
             Place::Unknown => None,
             Place::Hidden => Some(Edge::Hidden),
             Place::At(slot) => {
-                let end = tray.or(*measured).unwrap_or(fallback);
+                let end = tray.unwrap_or_else(|| measured.edge(dpi, fallback));
                 Some(Edge::Right(layout::to_physical(end, dpi, slot).1))
             }
         }
@@ -151,7 +173,9 @@ fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
         };
         let mut bars = Taskbar::all();
         bars.retain(|bar| {
-            let Some((_, want)) = widths.iter().find(|(hwnd, _)| *hwnd == bar.hwnd() as isize)
+            let Some((_, want, _)) = widths
+                .iter()
+                .find(|(hwnd, ..)| *hwnd == bar.hwnd() as isize)
             else {
                 return false;
             };
@@ -184,9 +208,14 @@ fn coordinate(requests: Receiver<Widths>, results: Sender<Placements>) {
                     }
                 }
             }
-            placements
-                .windows
-                .insert(bar.hwnd() as isize, (layout.place(ID), tray));
+            let mirror = widths
+                .iter()
+                .find(|(hwnd, ..)| *hwnd == bar.hwnd() as isize)
+                .and_then(|entry| entry.2);
+            placements.windows.insert(
+                bar.hwnd() as isize,
+                (layout.place(ID), TrayMeasurement { left: tray, mirror }),
+            );
         }
         if results.send(placements).is_err() {
             break;
@@ -199,6 +228,25 @@ mod tests {
     use super::*;
     use layout::{Entry, Input, Record};
     use taskbar_widgets::Slot;
+
+    #[test]
+    fn mirrored_tray_tracks_both_directions_before_the_next_measurement() {
+        let before = TrayMeasurement {
+            left: Some(4092),
+            mirror: Some(4084),
+        };
+        assert_eq!(before.edge(96, 4058), 4066);
+        let expanded = TrayMeasurement {
+            left: Some(4066),
+            mirror: Some(4058),
+        };
+        assert_eq!(expanded.edge(96, 4084), 4092);
+        let clock = TrayMeasurement {
+            left: Some(4380),
+            mirror: Some(4084),
+        };
+        assert_eq!(clock.edge(96, 4058), 4380);
+    }
 
     #[test]
     fn measurement_worker_accepts_a_new_session_after_deregistration() {

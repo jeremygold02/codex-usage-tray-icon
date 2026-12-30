@@ -15,10 +15,13 @@ use windows_sys::Win32::Graphics::Gdi::{
     RGN_ERROR,
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClientRect, GetWindowRect, IsWindowVisible,
+    FindWindowExW, FindWindowW, GetClientRect, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +128,14 @@ fn visible_rect(window: HWND) -> Option<RECT> {
 fn child(parent: HWND, class: PCWSTR, bar: RECT) -> Option<RECT> {
     // SAFETY: class is a static null-terminated name. Reject stale or off-screen
     // bounds while Explorer or BatTray is rebuilding its widgets.
-    visible_rect(unsafe { FindWindowExW(parent, null_mut(), class, null()) }).filter(|r| {
+    child_bounds(
+        unsafe { FindWindowExW(parent, null_mut(), class, null()) },
+        bar,
+    )
+}
+
+fn child_bounds(hwnd: HWND, bar: RECT) -> Option<RECT> {
+    visible_rect(hwnd).filter(|r| {
         r.top < bar.bottom && r.bottom > bar.top && r.left < bar.right && r.right > bar.left
     })
 }
@@ -231,8 +241,78 @@ fn position(
     }
 }
 
+struct TrayWatch {
+    source: HWND,
+    hook: HWINEVENTHOOK,
+}
+
+impl TrayWatch {
+    fn install(source: HWND) -> Option<Self> {
+        if source.is_null() {
+            return None;
+        }
+        // SAFETY: the callback runs on the installing message-loop thread.
+        // Never use thread zero, which would watch the entire desktop.
+        unsafe {
+            let thread = GetWindowThreadProcessId(source, null_mut());
+            if thread == 0 {
+                return None;
+            }
+            let hook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(tray_changed),
+                0,
+                thread,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            (!hook.is_null()).then(|| Self { source, hook })
+        }
+    }
+}
+
+impl Drop for TrayWatch {
+    fn drop(&mut self) {
+        // SAFETY: this thread owns the hook for its entire lifetime.
+        unsafe { UnhookWinEvent(self.hook) };
+    }
+}
+
+unsafe extern "system" fn tray_changed(
+    hook: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if object != OBJID_WINDOW || child != 0 {
+        return;
+    }
+    super::APP.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = state.as_mut() else { return };
+        let dock = &mut app.docking;
+        if !dock.tray_move_pending
+            && dock
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.hook == hook && w.source == hwnd)
+        {
+            // Defer layout until Explorer has finished the current burst of changes.
+            dock.tray_move_pending = PostMessageW(app.host, super::WM_TRAY_MOVED, 0, 0) != 0;
+        }
+    });
+}
+
 pub struct Docking {
     shared: shared::Layout,
+    watch: Option<TrayWatch>,
+    pub(super) tray_move_pending: bool,
     missing_since: Option<Instant>,
     retracted: bool,
 }
@@ -241,12 +321,15 @@ impl Docking {
     pub fn new() -> Self {
         Self {
             shared: shared::Layout::new(),
+            watch: None,
+            tray_move_pending: false,
             missing_since: None,
             retracted: false,
         }
     }
 
     pub fn release(&mut self) {
+        self.watch = None;
         self.missing_since = None;
         self.shared.receive();
         self.shared.request(Vec::new());
@@ -282,6 +365,7 @@ impl Docking {
         let mut requested = Vec::new();
         let bars = taskbars();
         let Some(&(primary, bounds)) = bars.first() else {
+            self.watch = None;
             self.shared.request(requested);
             return vec![];
         };
@@ -289,7 +373,14 @@ impl Docking {
         let primary_width = (bounds.right - bounds.left) as f32 * 96. / primary_dpi as f32;
         // Secondary XAML taskbars can mirror the whole notification area without
         // exposing TrayNotifyWnd. Use its measured logical width on the primary.
-        let tray_width = child(primary, w!("TrayNotifyWnd"), bounds)
+        // Rebind after Explorer restarts. If no hook is available, the
+        // ordinary placement tick still measures the tray as before.
+        let source = unsafe { FindWindowExW(primary, null_mut(), w!("TrayNotifyWnd"), null()) };
+        if self.watch.as_ref().map_or(null_mut(), |watch| watch.source) != source {
+            self.watch = TrayWatch::install(source);
+        }
+        let primary_tray = child_bounds(source, bounds);
+        let tray_width = primary_tray
             .map(|tray| (bounds.right - tray.left) as f32 * 96. / primary_dpi as f32)
             .unwrap_or(84.);
         let apps_on_left = left && left_aligned();
@@ -340,7 +431,11 @@ impl Docking {
                     None
                 } else {
                     let want = shared::logical_width(width, native, inset);
-                    requested.push((parent as isize, want));
+                    // Pair a secondary UIA measurement with the DPI-scaled
+                    // primary edge that prompted it, even if it returns late.
+                    let mirror =
+                        (index != 0 && tray.is_none() && primary_tray.is_some()).then_some(end);
+                    requested.push((parent as isize, want, mirror));
                     self.shared
                         .right_edge(parent as isize, native, tray.map(|r| r.left), end)
                 };
