@@ -27,8 +27,8 @@
 //!
 //! 1. The old process closes its UI and releases the single-instance lock,
 //!    then calls [`apply_and_restart`]. That verifies `.tmp` again, renames
-//!    `<exe>` to `.old` and `.tmp` to `<exe>` (a running executable can be
-//!    renamed but not deleted), and starts `<exe> --update-confirm <id>`.
+//!    `<exe>` to `.old` and `.tmp` to `<exe>`, and starts
+//!    `<exe> --update-confirm <id>`.
 //! 2. In the new process [`startup`] returns [`Startup::Updated`]. Once its
 //!    UI is up it calls [`Confirmation::confirm`], which creates `.ok` and
 //!    then deletes `.old` and `.ok`, retrying every 250 ms for up to 10 s
@@ -1115,7 +1115,7 @@ fn roll_back(files: &UpdateFiles, process: Option<&mut dyn Process>, host: &dyn 
         restore(&files.failed, &files.target, host);
         return false;
     }
-    remove_file(
+    remove_executable(
         &files.failed,
         ROLLBACK_ATTEMPTS,
         ROLLBACK_RETRY_MILLISECONDS,
@@ -1168,10 +1168,17 @@ fn move_file(from: &Path, to: &Path, attempts: u32, delay: u32, host: &dyn Host)
     false
 }
 
-/// Deletes a file, retrying while it is still in use. True once it is gone.
-fn remove_file(path: &Path, attempts: u32, delay: u32, host: &dyn Host) -> bool {
+/// Windows can unlink a running executable if it has another hard link
+/// (e.g. Cargo's copy in deps). Opening for write without truncating still
+/// fails while the image is mapped, so check that before removing its name.
+fn remove_executable(path: &Path, attempts: u32, delay: u32, host: &dyn Host) -> bool {
     for attempt in 1..=attempts {
-        match fs::remove_file(path) {
+        let removed = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map(drop)
+            .and_then(|()| fs::remove_file(path));
+        match removed {
             Ok(()) => return true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
             Err(_) if attempt < attempts => host.sleep(delay),
@@ -1237,10 +1244,9 @@ impl Confirmation {
 
     /// True once the previous executable and the confirmation are gone.
     fn remove_previous(&self, host: &dyn Host) -> bool {
-        // While the previous process is alive its executable cannot be
-        // deleted, and it may not have seen the confirmation yet, so the
-        // confirmation outlives the executable.
-        remove_file(
+        // The previous process may still be waiting for its first poll.
+        // Keep the confirmation until the previous image is released.
+        remove_executable(
             &self.files.previous,
             CLEANUP_ATTEMPTS,
             CLEANUP_RETRY_MILLISECONDS,
@@ -2841,6 +2847,30 @@ mod tests {
             old_executable()
         );
         assert_eq!(host.started().len(), 2);
+    }
+
+    #[test]
+    fn hard_linked_running_executable_keeps_confirmation_until_exit() {
+        let directory = TestDirectory::new("hard-link");
+        let target = directory.file(EXECUTABLE_NAME);
+        let files = UpdateFiles::new(&target, FIRST_ID).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        fs::copy(system.join("waitfor.exe"), &target).unwrap();
+        let other = directory.file("other.exe");
+        fs::hard_link(&target, &other).unwrap();
+        let signal = format!("UsageTrayRsHardLink{}", std::process::id());
+        let mut process = SystemHost.start(&target, &["/t", "15", &signal]).unwrap();
+        fs::rename(&target, &files.previous).unwrap();
+        let confirmation = Confirmation { files };
+        assert!(confirmation.signal());
+        let cleaned = confirmation.remove_previous(&FakeHost::new(None));
+        assert!(!process.has_exited());
+        assert!(process.terminate());
+        assert!(!cleaned);
+        assert!(confirmation.files.previous.is_file());
+        assert!(confirmation.files.confirmed.is_file());
+        assert!(confirmation.remove_previous(&SystemHost));
+        assert!(other.is_file());
     }
 
     #[test]
