@@ -69,14 +69,14 @@ impl Palette {
             Theme::LiquidGlass => Self {
                 // Keep text and solid swatches opaque. Only the material
                 // behind them is composited with the desktop.
-                paper: 0xFF0C_1422,
-                edge: 0x55D9_EBFF,
-                line: 0x26E1_EEFF,
+                paper: 0xFF18_1818,
+                edge: 0x55FF_FFFF,
+                line: 0x26FF_FFFF,
                 ink: 0xFFFF_FFFF,
-                muted: 0xFFEB_F3FF,
-                track: 0x8072_849D,
-                hover: 0xC048_5C78,
-                control: 0x6811_1B2F,
+                muted: 0xFFF3_F3F3,
+                track: 0x42FF_FFFF,
+                hover: 0x38FF_FFFF,
+                control: 0x1800_0000,
                 accent,
                 light: false,
                 glass: true,
@@ -154,23 +154,16 @@ impl Palette {
             return;
         }
         let radius = glass::radius(rect.w);
-        let tint = blend(0xFF0D_1625, self.accent, 0.10) & 0x00FF_FFFF;
         let fill = if backdrop.is_some_and(|b| b.paint(g, rect, radius)) {
-            [
-                0x3069_87AB,
-                0x2400_0000 | tint,
-                0x150B_1226,
-                0x1C00_0000 | tint,
-                0x345B_7D9C,
-            ]
+            [0x0AFF_FFFF, 0x02FF_FFFF, 0, 0x0300_0000, 0x08FF_FFFF]
         } else {
             // Preserve contrast if Windows cannot supply a backdrop.
             [
-                0xDD30_3F55,
-                0xE400_0000 | tint,
-                0xE90D_1423,
-                0xE414_1D30,
-                0xDB00_0000 | tint,
+                0xDD32_3232,
+                0xE427_2727,
+                0xE91A_1A1A,
+                0xE420_2020,
+                0xDB2E_2E2E,
             ]
         };
         g.gradient_panel(
@@ -179,9 +172,9 @@ impl Palette {
             fill,
             [
                 0xDEFF_FFFF,
-                0x75E0_EFFF,
-                0x38AC_C7E3,
-                0x91C9_E5FF,
+                0x75FF_FFFF,
+                0x30FF_FFFF,
+                0x91FF_FFFF,
                 0xD9FF_FFFF,
             ],
         );
@@ -1109,6 +1102,8 @@ mod tests {
                 }
                 for y in 14..SETTINGS_HEIGHT as i32 - 14 {
                     let background = canvas.pixel(184, y);
+                    let gray = background & 255;
+                    assert_eq!(background & 0xffffff, gray * 0x010101);
                     for ink in colors {
                         assert_eq!(ink >> 24, 255);
                         let ratio = contrast_ratio(ink, background);

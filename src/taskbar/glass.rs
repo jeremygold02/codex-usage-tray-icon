@@ -146,7 +146,7 @@ fn smooth(a: u32, b: u32, c: u32) -> u32 {
 fn refract(mut source: Vec<u32>, width: usize) -> Vec<u32> {
     let height = source.len() / width;
     let mut result = vec![0; source.len()];
-    for _ in 0..3 {
+    for _ in 0..2 {
         for (i, pixel) in result.iter_mut().enumerate() {
             let x = i % width;
             let left = if x == 0 { i } else { i - 1 };
@@ -190,28 +190,38 @@ fn refract(mut source: Vec<u32>, width: usize) -> Vec<u32> {
                 | (color & 0xff00)
                 | (sample(sx - rx, sy - ry) & 0xff);
         }
-        *pixel = tint(color, bend);
+        *pixel = transmit(color, bend);
     }
     result
 }
 
-fn tint(color: u32, bend: f32) -> u32 {
+fn transmit(color: u32, bend: f32) -> u32 {
     let r = ((color >> 16) & 255) as f32;
     let g = ((color >> 8) & 255) as f32;
     let b = (color & 255) as f32;
-    // Preserve saturated colors while limiting the brightness of even a
-    // white document underneath small text. Let more light through the rim.
-    let luma = 0.22 * r + 0.70 * g + 0.08 * b;
+    // Keep the desktop's hue and dark detail. Compress bright backgrounds
+    // under the text and let the curved rim catch more light.
     let light = 0.22 * r * r + 0.70 * g * g + 0.08 * b * b;
-    let gain = (0.91 + bend * bend * 0.65) / (1. + light / 5200.).sqrt();
-    let channel =
-        |v: f32, base: f32| (base + gain * (v + 0.22 * (v - luma))).clamp(0., 255.) as u32;
-    0xfb00_0000 | (channel(r, 6.) << 16) | (channel(g, 10.) << 8) | channel(b, 19.)
+    let gain = (1. + bend * bend * 0.85) / (1. + light / 6000.).sqrt();
+    let channel = |v: f32| (v * gain).min(255.) as u32;
+    0xfb00_0000 | (channel(r) << 16) | (channel(g) << 8) | channel(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_glass_preserves_neutral_grays_and_dark_detail() {
+        for gray in [0, 32, 128, 255] {
+            let face = transmit(gray * 0x010101, 0.);
+            let value = face & 255;
+            assert_eq!(face & 0xffffff, value * 0x010101);
+            if gray <= 32 {
+                assert!(gray.abs_diff(value) <= 3);
+            }
+        }
+    }
 
     #[test]
     fn liquid_glass_bends_a_straight_line_near_the_rim() {

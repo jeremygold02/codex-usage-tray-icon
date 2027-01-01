@@ -77,26 +77,26 @@ impl Form<'_> {
             let fill = if selected {
                 [
                     0xFFFF_FFFF,
-                    0xFFF4_F9FF,
-                    0xFFDA_E7F8,
-                    0xFFCE_DDF4,
-                    0xFFF0_F8FF,
+                    0xFFF9_F9F9,
+                    0xFFE7_E7E7,
+                    0xFFDD_DDDD,
+                    0xFFF8_F8F8,
                 ]
             } else if hot {
                 [
-                    0xBC94_B7DE,
-                    0xB858_7496,
-                    0xB43F_5270,
-                    0xAF32_4364,
-                    0xB65A_7397,
+                    0x50FF_FFFF,
+                    0x2CFF_FFFF,
+                    0x20FF_FFFF,
+                    0x18FF_FFFF,
+                    0x30FF_FFFF,
                 ]
             } else {
                 [
-                    0x789F_B9DA,
-                    0x7054_6681,
-                    0x6034_415C,
-                    0x6823_304A,
-                    0x694C_607D,
+                    0x2CFF_FFFF,
+                    0x12FF_FFFF,
+                    0x08FF_FFFF,
+                    0x1000_0000,
+                    0x14FF_FFFF,
                 ]
             };
             self.g.gradient_panel(
@@ -105,10 +105,10 @@ impl Form<'_> {
                 fill,
                 [
                     0xAEFF_FFFF,
-                    0x62E6_F5FF,
-                    0x2AD1_E7FF,
-                    0x54DB_EEFF,
-                    0x92FA_FFFF,
+                    0x62FF_FFFF,
+                    0x2AFF_FFFF,
+                    0x54FF_FFFF,
+                    0x92FF_FFFF,
                 ],
             );
         } else {
