@@ -337,6 +337,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 WM_TIMER if hwnd == app.host => app.tick(false, false),
+                WM_TIMER if wp == glass::TIMER && (hwnd == app.panel || hwnd == app.tip) => {
+                    if let Some((width, height, scale)) =
+                        app.backdrop.as_mut().and_then(|b| b.tick(hwnd))
+                    {
+                        app.paint_popup(hwnd, width, height, scale);
+                    }
+                }
                 WM_HISTORY_EVENT if hwnd == app.host => {
                     app.history.event(hwnd, wp, lp);
                     if app.page == Some(Page::Usage) || app.hover.is_some() {
@@ -712,7 +719,14 @@ impl Widget {
             self.backdrop = None;
         }
         SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        if self.paint_popup(window, width, height, scale) {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        } else {
+            self.backdrop = None;
+        }
+    }
 
+    fn paint_popup(&mut self, window: HWND, width: i32, height: i32, scale: f32) -> bool {
         let mut hits = vec![];
         if paint_layer(window, width, height, scale, |g| {
             if let Some(page) = self.page {
@@ -722,7 +736,9 @@ impl Widget {
             }
         }) {
             self.hits = hits;
-            ShowWindow(window, SW_SHOWNOACTIVATE);
+            true
+        } else {
+            false
         }
     }
 

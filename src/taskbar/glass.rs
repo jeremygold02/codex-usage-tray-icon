@@ -1,5 +1,4 @@
-//! One low-resolution, refracted backdrop per open popup. Only the finished
-//! material survives the first paint. Never sample on hover or animation frames.
+//! Refresh only the visible Liquid Glass popup, independently of usage polling.
 use crate::gfx::{Graphics, Rect};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::HWND;
@@ -10,8 +9,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    IsWindowVisible, KillTimer, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
+
+pub(super) const TIMER: usize = 4;
+const FRAME_MS: u32 = 40;
 
 pub(super) fn radius(width: f32) -> f32 {
     if width <= super::render::TIP_WIDTH {
@@ -22,9 +25,26 @@ pub(super) fn radius(width: f32) -> f32 {
 }
 
 pub(super) struct Backdrop {
+    window: HWND,
+    live: bool,
     bounds: [i32; 4],
+    scale: f32,
     columns: usize,
+    rows: usize,
+    source: Vec<u32>,
     pixels: Vec<u32>,
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        // SAFETY: the UI thread owns both the popup and its backdrop.
+        if self.live {
+            unsafe {
+                KillTimer(self.window, TIMER);
+                SetWindowDisplayAffinity(self.window, WDA_NONE);
+            }
+        }
+    }
 }
 
 impl Backdrop {
@@ -33,23 +53,38 @@ impl Backdrop {
         let columns = (super::render::WIDTH / 2.) as usize;
         let rows = (super::render::SETTINGS_HEIGHT / 2.).round() as usize;
         Self {
+            window: null_mut(),
+            live: false,
             bounds: [0; 4],
+            scale: 1.,
             columns,
+            rows,
+            source: Vec::new(),
             pixels: refract(vec![color; columns * rows], columns),
         }
     }
 
     pub fn prepare(slot: &mut Option<Self>, window: HWND, bounds: [i32; 4], scale: f32) {
-        if slot.as_ref().is_some_and(|b| b.bounds == bounds) {
+        if slot
+            .as_ref()
+            .is_some_and(|b| b.window == window && b.bounds == bounds && b.scale == scale)
+        {
             return;
         }
-        // Layered windows can appear in a desktop DC. On a size or theme
-        // change, take the old layer out of the composition without losing
-        // activation. The caller restores its new bounds before painting.
+        let replacing = slot.is_some();
+        *slot = None;
+        // The desktop DC includes layered windows. Exclude this popup so its
+        // text never feeds back into subsequent frames. If unavailable, keep
+        // the original single capture with the old layer temporarily resized.
         // SAFETY: window is the widget's own popup on the current UI thread.
-        unsafe {
+        let live = unsafe {
             let visible = IsWindowVisible(window) != 0;
-            if visible {
+            let excluded = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) != 0;
+            let live = excluded && SetTimer(window, TIMER, FRAME_MS, None) != 0;
+            if excluded && !live {
+                SetWindowDisplayAffinity(window, WDA_NONE);
+            }
+            if visible && !live {
                 SetWindowPos(
                     window,
                     null_mut(),
@@ -60,23 +95,53 @@ impl Backdrop {
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
                 );
             }
-            if visible || slot.is_some() {
+            if visible || replacing {
                 DwmFlush();
             }
-        }
+            live
+        };
         let [_, _, width, height] = bounds;
         // One texel per two logical pixels, independent of monitor scale.
         let size = |n: i32| (n as f32 / (2. * scale)).round().clamp(1., 1024.) as usize;
         let columns = size(width);
         let rows = size(height);
-        let pixels = sample(bounds, columns, rows)
-            .map(|colors| refract(colors, columns))
-            .unwrap_or_default();
-        *slot = Some(Self {
+        let mut backdrop = Self {
+            window,
+            live,
             bounds,
+            scale,
             columns,
-            pixels,
-        });
+            rows,
+            source: Vec::new(),
+            pixels: Vec::new(),
+        };
+        backdrop.refresh();
+        *slot = Some(backdrop);
+    }
+
+    pub fn tick(&mut self, window: HWND) -> Option<(i32, i32, f32)> {
+        // A queued timer can outlive the popup that started it.
+        if !self.live || self.window != window || unsafe { IsWindowVisible(window) } == 0 {
+            return None;
+        }
+        let [_, _, width, height] = self.bounds;
+        self.refresh().then_some((width, height, self.scale))
+    }
+
+    fn refresh(&mut self) -> bool {
+        let Some(source) = sample(self.bounds, self.columns, self.rows) else {
+            return false;
+        };
+        self.update(source)
+    }
+
+    fn update(&mut self, source: Vec<u32>) -> bool {
+        if self.source == source {
+            return false;
+        }
+        self.source = source;
+        self.pixels = refract(self.source.clone(), self.columns);
+        true
     }
 
     pub fn paint(&self, g: &Graphics, rect: Rect, radius: f32) -> bool {
@@ -210,6 +275,17 @@ fn transmit(color: u32, bend: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stationary_popup_updates_only_when_background_changes() {
+        let mut glass = Backdrop::solid(0);
+        let frame = vec![0x002010; glass.columns * glass.rows];
+        assert!(glass.update(frame.clone()));
+        let first = glass.pixels.clone();
+        assert!(!glass.update(frame));
+        assert!(glass.update(vec![0x100020; glass.columns * glass.rows]));
+        assert_ne!(first, glass.pixels);
+    }
 
     #[test]
     fn clear_glass_preserves_neutral_grays_and_dark_detail() {
